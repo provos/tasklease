@@ -639,6 +639,7 @@ def test_topics_list_aggregates_tasks_and_empty_pollers(
                 "held": 1,
                 "oldest_available_at": None,
                 "declared": False,
+                "active_waiters": 0,
             },
             {
                 "topic": "b",
@@ -646,6 +647,7 @@ def test_topics_list_aggregates_tasks_and_empty_pollers(
                 "held": 0,
                 "oldest_available_at": start,
                 "declared": False,
+                "active_waiters": 0,
             },
             {
                 "topic": "idle",
@@ -653,6 +655,7 @@ def test_topics_list_aggregates_tasks_and_empty_pollers(
                 "held": 0,
                 "oldest_available_at": None,
                 "declared": False,
+                "active_waiters": 0,
             },
         ]
 
@@ -878,3 +881,212 @@ def test_long_poll_is_not_cut_short_by_frequent_wakeups(
         )
     assert time.monotonic() - started >= 0.9
     assert wakeups[0] > 1000
+
+
+def test_fake_board_records_renewal_liveness_and_retains_poller(
+    board: FakeBoard, clock: Clock
+) -> None:
+    start = clock.now
+    with (
+        board.client("token", "worker-1") as worker_client,
+        board.client("token", "diag-cli") as diag_client,
+    ):
+        worker_client.create({"domain": board.domain, "topic": "work/long", "data": {}})
+        task = worker_client.own(
+            {"domain": board.domain, "topic": "work/long", "hold_seconds": 60}
+        )["task"]
+        clock.now = start + 10_000
+        # Renewing via a different worker label still attributes to row.owner.worker.
+        diag_client.renew(
+            {
+                "domain": board.domain,
+                "topic": "work/long",
+                "id": task["id"],
+                "hold_seconds": 60,
+            }
+        )
+        pollers = worker_client.topic_pollers(
+            {"domain": board.domain, "topic": "work/long"}
+        )["pollers"]
+        assert pollers == [
+            {
+                "identity": "worker",
+                "worker": "worker-1",
+                "last_polled_at": start,
+                "last_owned_at": start,
+                "last_renewed_at": start + 10_000,
+                "active": False,
+            }
+        ]
+        # Delete the task and advance past 7d from last_polled_at,
+        # while staying within 7d of last_renewed_at.
+        worker_client.delete(
+            {"domain": board.domain, "topic": "work/long", "id": task["id"]}
+        )
+        clock.now = start + 7 * 86400 * 1000 + 5_000
+        assert (
+            len(
+                worker_client.topic_pollers(
+                    {"domain": board.domain, "topic": "work/long"}
+                )["pollers"]
+            )
+            == 1
+        )
+        assert [
+            t["topic"]
+            for t in worker_client.topics_list({"domain": board.domain})["topics"]
+        ] == ["work/long"]
+        clock.now = start + 7 * 86400 * 1000 + 10_001
+        assert (
+            worker_client.topic_pollers({"domain": board.domain, "topic": "work/long"})[
+                "pollers"
+            ]
+            == []
+        )
+        assert worker_client.topics_list({"domain": board.domain})["topics"] == []
+
+
+def test_fake_board_reports_active_waiters_while_long_poll_is_parked(
+    board: FakeBoard,
+) -> None:
+    with (
+        board.client("token", "waiter-1") as waiter,
+        board.client("token", "observer") as observer,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        pending = pool.submit(
+            waiter.own,
+            {
+                "domain": board.domain,
+                "topics": ["work/a", "work/b"],
+                "hold_seconds": 60,
+                "wait_seconds": 5,
+            },
+        )
+        deadline = time.monotonic() + 2
+        while True:
+            live = board.pollers.get(("work/a", "worker", "waiter-1"))
+            if live is not None and live["active"]:
+                break
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        topics = {
+            t["topic"]: t["active_waiters"]
+            for t in observer.topics_list({"domain": board.domain})["topics"]
+        }
+        assert topics == {"work/a": 1, "work/b": 1}
+        assert (
+            observer.topic_pollers({"domain": board.domain, "topic": "work/a"})[
+                "pollers"
+            ][0]["active"]
+            is True
+        )
+
+        observer.create({"domain": board.domain, "topic": "work/a", "data": {}})
+        assert pending.result(timeout=2)["task"]["topic"] == "work/a"
+        assert (
+            observer.topic_pollers({"domain": board.domain, "topic": "work/a"})[
+                "pollers"
+            ][0]["active"]
+            is False
+        )
+        topics_after = {
+            t["topic"]: t["active_waiters"]
+            for t in observer.topics_list({"domain": board.domain})["topics"]
+        }
+        assert topics_after == {"work/a": 0, "work/b": 0}
+
+
+def test_fake_board_counts_shared_worker_waiters_independently(
+    board: FakeBoard,
+) -> None:
+    with (
+        board.client("token", "shared") as waiter_a,
+        board.client("token", "shared") as waiter_b,
+        board.client("token", "observer") as observer,
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        req: p.OwnRequest = {
+            "domain": board.domain,
+            "topic": "work/shared",
+            "hold_seconds": 60,
+            "wait_seconds": 5,
+        }
+        fut_a = pool.submit(waiter_a.own, req)
+        fut_b = pool.submit(waiter_b.own, req)
+        deadline = time.monotonic() + 2
+        while True:
+            rows = observer.topics_list({"domain": board.domain})["topics"]
+            if rows and rows[0]["active_waiters"] == 2:
+                break
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        pollers = observer.topic_pollers(
+            {"domain": board.domain, "topic": "work/shared"}
+        )["pollers"]
+        assert len(pollers) == 1 and pollers[0]["active"] is True
+
+        # Wake only one of the two shared waiters; active must stay True.
+        observer.create({"domain": board.domain, "topic": "work/shared", "data": {}})
+        deadline = time.monotonic() + 2
+        while True:
+            rows = observer.topics_list({"domain": board.domain})["topics"]
+            if rows and rows[0]["active_waiters"] == 1:
+                break
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        assert (
+            observer.topic_pollers({"domain": board.domain, "topic": "work/shared"})[
+                "pollers"
+            ][0]["active"]
+            is True
+        )
+
+        # Wake the second waiter; both active and active_waiters drop to 0/False.
+        observer.create({"domain": board.domain, "topic": "work/shared", "data": {}})
+        fut_a.result(timeout=2)
+        fut_b.result(timeout=2)
+        assert (
+            observer.topics_list({"domain": board.domain})["topics"][0][
+                "active_waiters"
+            ]
+            == 0
+        )
+        assert (
+            observer.topic_pollers({"domain": board.domain, "topic": "work/shared"})[
+                "pollers"
+            ][0]["active"]
+            is False
+        )
+
+
+def test_fake_board_update_identity_replaces_scopes_atomically(
+    board: FakeBoard,
+) -> None:
+    board.add_identity(
+        "worker-u", "tok-u", create=["done/*"], own=["work/old"], read=[]
+    )
+    with board.client("tok-u") as client:
+        assert client.identity_whoami({})["scopes"] == {
+            "create": ["done/*", "work/old/error"],
+            "own": ["work/old"],
+            "read": [],
+        }
+        board.update_identity(
+            "worker-u", create=["reply/*"], own=["work/new"], read=["**"]
+        )
+        assert client.identity_whoami({})["scopes"] == {
+            "create": ["reply/*", "work/new/error"],
+            "own": ["work/new"],
+            "read": ["**"],
+        }
+        # Old error grant is gone; new error grant works.
+        with pytest.raises(Forbidden):
+            client.create(
+                {"domain": board.domain, "topic": "work/old/error", "data": {}}
+            )
+        client.create({"domain": board.domain, "topic": "work/new/error", "data": {}})
+    with pytest.raises(KeyError):
+        board.update_identity("missing", read=["**"])
+    with pytest.raises(ValueError):
+        board.update_identity("worker-u", own=["a" * 251])

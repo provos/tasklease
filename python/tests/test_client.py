@@ -45,6 +45,7 @@ CALLS: dict[str, Callable[[Client, dict[str, object]], object]] = {
     "blob.put_url": lambda c, r: c.blob_put_url(cast(p.BlobPutUrlRequest, r)),
     "blob.get_url": lambda c, r: c.blob_get_url(cast(p.BlobGetUrlRequest, r)),
     "identity.add": lambda c, r: c.identity_add(cast(p.IdentityAddRequest, r)),
+    "identity.update": lambda c, r: c.identity_update(cast(p.IdentityUpdateRequest, r)),
     "identity.revoke": lambda c, r: c.identity_revoke(cast(p.IdentityRevokeRequest, r)),
     "identity.rotate": lambda c, r: c.identity_rotate(cast(p.IdentityRotateRequest, r)),
     "identity.list": lambda c, r: c.identity_list(cast(p.IdentityListRequest, r)),
@@ -1180,3 +1181,53 @@ def test_client_token_reload_is_thread_safe_under_concurrent_401() -> None:
             thread.join(timeout=5)
     assert results == ["mac-1", "mac-1"]
     assert loader_calls == 1
+
+
+def test_identity_update_explains_older_service() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/identity.update":
+            return httpx.Response(
+                400,
+                json={
+                    "ok": False,
+                    "error": {"code": "invalid", "message": "Unknown operation"},
+                },
+            )
+        if request.url.path == "/v1/version":
+            return httpx.Response(
+                200, json={"service_version": "0.7.1", "protocol": "v1"}
+            )
+        raise AssertionError(f"Unexpected request: {request.url}")
+
+    with Client(
+        "https://tasks.example",
+        TOKEN,
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        with pytest.raises(Invalid, match=r"0\.7\.1.*identity\.update.*0\.8\.0"):
+            client.identity_update({"name": "linux-1", "operator": True})
+
+
+def test_identity_update_preserves_error_on_current_service() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/identity.update":
+            return httpx.Response(
+                400,
+                json={
+                    "ok": False,
+                    "error": {"code": "invalid", "message": "Unknown operation"},
+                },
+            )
+        if request.url.path == "/v1/version":
+            return httpx.Response(
+                200, json={"service_version": "0.8.0", "protocol": "v1"}
+            )
+        raise AssertionError(f"Unexpected request: {request.url}")
+
+    with Client(
+        "https://tasks.example",
+        TOKEN,
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        with pytest.raises(Invalid, match="^Unknown operation$"):
+            client.identity_update({"name": "linux-1", "operator": True})

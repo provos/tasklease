@@ -15,7 +15,10 @@ import { failure } from "../src/errors";
 import type { Data } from "../src/generated/protocol";
 import { newTaskId } from "../src/ids";
 import type { Caller, Result } from "../src/types";
-import { dropCompletionLatencyColumns } from "./migrations";
+import {
+  dropCompletionLatencyColumns,
+  dropPollerRenewalColumn,
+} from "./migrations";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -89,6 +92,7 @@ describe("DomainObject task transactions", () => {
         held: 1,
         oldest_available_at: now - 3000,
         declared: false,
+        active_waiters: 0,
       },
     ]);
     for (const expected of rows.slice(1)) {
@@ -107,6 +111,7 @@ describe("DomainObject task transactions", () => {
         held: 4,
         oldest_available_at: null,
         declared: false,
+        active_waiters: 0,
       },
     ]);
   });
@@ -231,6 +236,7 @@ describe("DomainObject task transactions", () => {
         held: 12,
         oldest_available_at: null,
         declared: false,
+        active_waiters: 0,
       },
     ]);
     await runInDurableObject(stub, (_instance, state) => {
@@ -662,6 +668,7 @@ describe("DomainObject task transactions", () => {
       held: 0,
       oldest_available_at: null,
       declared: true,
+      active_waiters: 0,
     });
     expect(topics[3]).toEqual({
       topic: taskOnlyTopic,
@@ -669,6 +676,7 @@ describe("DomainObject task transactions", () => {
       held: 0,
       oldest_available_at: taskOnly.created_at,
       declared: false,
+      active_waiters: 0,
     });
     expect(
       success(
@@ -1132,7 +1140,7 @@ describe("DomainObject task transactions", () => {
     await runInDurableObject(stub, (_instance, state) => {
       expect(
         state.storage.sql.exec("SELECT version FROM schema_version").one(),
-      ).toEqual({ version: 6 });
+      ).toEqual({ version: 7 });
       expect(
         state.storage.sql.exec("SELECT value FROM phase_one_marker").one(),
       ).toEqual({ value: "retained" });
@@ -1308,7 +1316,7 @@ describe("origin identity and first-stage cancellation", () => {
     await runInDurableObject(stub, (_instance, state) => {
       expect(
         state.storage.sql.exec("SELECT version FROM schema_version").one(),
-      ).toEqual({ version: 6 });
+      ).toEqual({ version: 7 });
     });
   });
 });
@@ -1547,7 +1555,320 @@ describe("Create idempotency", () => {
     await runInDurableObject(stub, (_instance, state) => {
       expect(
         state.storage.sql.exec("SELECT version FROM schema_version").one(),
-      ).toEqual({ version: 6 });
+      ).toEqual({ version: 7 });
+    });
+  });
+
+  it("upgrades schema version 6 by adding last_renewed_at without altering existing pollers", async () => {
+    const { domain, stub } = fixture("poller-v6-migration");
+    const topic = "work/linux";
+    error(await stub.own({ domain, topic, hold_seconds: 60 }, worker), "empty");
+    await runInDurableObject(stub, (_instance, state) => {
+      dropPollerRenewalColumn(state.storage.sql);
+      state.storage.sql.exec("UPDATE schema_version SET version = 6");
+    });
+    await evictDurableObject(stub);
+    const [poller] = success(
+      await stub.topicPollers({ domain, topic }, creator),
+    ).pollers;
+    expect(poller).toMatchObject({
+      identity: worker.identity,
+      worker: worker.worker,
+      last_renewed_at: null,
+      active: false,
+    });
+    await runInDurableObject(stub, (_instance, state) => {
+      expect(
+        state.storage.sql.exec("SELECT version FROM schema_version").one(),
+      ).toEqual({ version: 7 });
+    });
+  });
+
+  it("records unthrottled last_renewed_at for the task owner only and retains renewed pollers", async () => {
+    const { domain, stub } = fixture("poller-renew");
+    const topic = "work/long";
+    const base = 1_800_000_000_000;
+    await runInDurableObject(stub, async (instance: DomainObject, state) => {
+      const clock = vi.spyOn(Date, "now").mockReturnValue(base);
+      try {
+        const unownedId = success(
+          await instance.create({ domain, topic, data: {} }, creator),
+        ).id;
+        // Operator renewing an unowned task must never create a poller row.
+        success(
+          await instance.renew(
+            { domain, topic, id: unownedId, hold_seconds: 60 },
+            operator,
+          ),
+        );
+        expect(
+          success(await instance.topicPollers({ domain, topic }, creator))
+            .pollers,
+        ).toEqual([]);
+        success(
+          await instance.delete({ domain, topic, id: unownedId }, operator),
+        );
+
+        success(await instance.create({ domain, topic, data: {} }, creator));
+        const task = success(
+          await instance.own({ domain, topic, hold_seconds: 60 }, worker),
+        ).task;
+        // Operator renewing another identity's task must not touch pollers.
+        clock.mockReturnValue(base + 10_000);
+        success(
+          await instance.renew(
+            { domain, topic, id: task.id, hold_seconds: 60 },
+            operator,
+          ),
+        );
+        expect(
+          success(await instance.topicPollers({ domain, topic }, creator))
+            .pollers,
+        ).toEqual([
+          {
+            identity: worker.identity,
+            worker: worker.worker,
+            last_polled_at: base,
+            last_owned_at: base,
+            last_renewed_at: null,
+            active: false,
+          },
+        ]);
+
+        // Owner renewing updates last_renewed_at without throttling or changing last_polled_at,
+        // and targets row.owner_worker even if X-Worker differs.
+        clock.mockReturnValue(base + 15_000);
+        success(
+          await instance.renew(
+            { domain, topic, id: task.id, hold_seconds: 60 },
+            { ...worker, worker: "diag-cli" },
+          ),
+        );
+        clock.mockReturnValue(base + 20_000);
+        success(
+          await instance.renew(
+            { domain, topic, id: task.id, hold_seconds: 60 },
+            worker,
+          ),
+        );
+        expect(
+          success(await instance.topicPollers({ domain, topic }, creator))
+            .pollers,
+        ).toEqual([
+          {
+            identity: worker.identity,
+            worker: worker.worker,
+            last_polled_at: base,
+            last_owned_at: base,
+            last_renewed_at: base + 20_000,
+            active: false,
+          },
+        ]);
+
+        // If the poller row was pruned on a >7-day task, renewal recreates it from row.owned_at.
+        state.storage.sql.exec("DELETE FROM pollers");
+        clock.mockReturnValue(base + 8 * DAY);
+        success(
+          await instance.renew(
+            { domain, topic, id: task.id, hold_seconds: 60 },
+            worker,
+          ),
+        );
+        expect(
+          success(await instance.topicPollers({ domain, topic }, creator))
+            .pollers,
+        ).toEqual([
+          {
+            identity: worker.identity,
+            worker: worker.worker,
+            last_polled_at: base,
+            last_owned_at: base,
+            last_renewed_at: base + 8 * DAY,
+            active: false,
+          },
+        ]);
+
+        // Poller with last_polled_at > 7d old but recent last_renewed_at survives alarm and stays visible
+        // even after the task itself is deleted.
+        success(await instance.delete({ domain, topic, id: task.id }, worker));
+        clock.mockReturnValue(base + 14 * DAY);
+        await instance.alarm();
+        expect(
+          success(await instance.topicPollers({ domain, topic }, creator))
+            .pollers,
+        ).toHaveLength(1);
+        expect(
+          success(await instance.topicsList({ domain }, operator)).topics.map(
+            (row) => row.topic,
+          ),
+        ).toEqual([topic]);
+        const snap = await (
+          await instance.monitorSnapshot({ domain }, operator)
+        ).json<{
+          topics: {
+            topic: string;
+            pollers: { last_renewed_at: number | null }[];
+          }[];
+        }>();
+        expect(snap.topics.map((row) => row.topic)).toEqual([topic]);
+        expect(snap.topics[0]!.pollers[0]!.last_renewed_at).toBe(
+          base + 8 * DAY,
+        );
+
+        // Once last_renewed_at is also > 7d old, alarm prunes the row.
+        clock.mockReturnValue(base + 15 * DAY + 1);
+        await instance.alarm();
+        expect(
+          success(await instance.topicPollers({ domain, topic }, creator))
+            .pollers,
+        ).toEqual([]);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+  });
+
+  it("reports live parked waiters via Poller.active and TopicSummary/SnapshotTopic.active_waiters", async () => {
+    const { domain, stub } = fixture("live-waiters");
+    const topicA = "work/a";
+    const topicB = "work/b";
+    await runInDurableObject(stub, async (instance: DomainObject) => {
+      const otherWorker: Caller = { ...worker, worker: "worker-2" };
+      const p1 = instance.park(
+        { domain, topics: [topicA, topicB], hold_seconds: 60, wait_seconds: 5 },
+        worker,
+        5_000,
+      );
+      const p2 = instance.park(
+        { domain, topic: topicA, hold_seconds: 60, wait_seconds: 5 },
+        otherWorker,
+        5_000,
+      );
+      // Let both park calls complete their recordPoll transaction and register.
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      const topics = success(
+        await instance.topicsList({ domain }, operator),
+      ).topics;
+      expect(topics.find((row) => row.topic === topicA)?.active_waiters).toBe(
+        2,
+      );
+      expect(topics.find((row) => row.topic === topicB)?.active_waiters).toBe(
+        1,
+      );
+
+      const pollersA = success(
+        await instance.topicPollers({ domain, topic: topicA }, creator),
+      ).pollers;
+      expect(pollersA).toMatchObject([
+        { identity: worker.identity, worker: "worker-1", active: true },
+        { identity: worker.identity, worker: "worker-2", active: true },
+      ]);
+
+      const snap = await (
+        await instance.monitorSnapshot({ domain }, operator)
+      ).json<{
+        topics: {
+          topic: string;
+          active_waiters: number;
+          pollers: { worker: string; active: boolean }[];
+        }[];
+      }>();
+      const snapA = snap.topics.find((row) => row.topic === topicA)!;
+      expect(snapA.active_waiters).toBe(2);
+      expect(snapA.pollers.every((row) => row.active)).toBe(true);
+
+      // Wake both waiters by creating two tasks on topicA.
+      success(
+        await instance.create({ domain, topic: topicA, data: {} }, creator),
+      );
+      success(
+        await instance.create({ domain, topic: topicA, data: {} }, creator),
+      );
+      expect(await Promise.all([p1, p2])).toEqual(["retry", "retry"]);
+
+      // After release, active_waiters drops back to 0 and active is false.
+      const topicsAfter = success(
+        await instance.topicsList({ domain }, operator),
+      ).topics;
+      expect(
+        topicsAfter.find((row) => row.topic === topicA)?.active_waiters,
+      ).toBe(0);
+      expect(
+        topicsAfter.find((row) => row.topic === topicB)?.active_waiters,
+      ).toBe(0);
+      const pollersAfter = success(
+        await instance.topicPollers({ domain, topic: topicA }, creator),
+      ).pollers;
+      expect(pollersAfter.every((row) => row.active === false)).toBe(true);
+
+      // Drain the two tasks created above so the next park calls actually block.
+      success(
+        await instance.own({ domain, topic: topicA, hold_seconds: 60 }, worker),
+      );
+      success(
+        await instance.own({ domain, topic: topicA, hold_seconds: 60 }, worker),
+      );
+
+      // Two concurrent parked waiters sharing the same (identity, worker):
+      // active_waiters is 2 while unique active pollers is 1, and releasing
+      // the first keeps active=true until the second is also released.
+      const sameA = instance.park(
+        { domain, topic: topicA, hold_seconds: 60, wait_seconds: 5 },
+        worker,
+        5_000,
+      );
+      const sameB = instance.park(
+        { domain, topic: topicA, hold_seconds: 60, wait_seconds: 5 },
+        worker,
+        5_000,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(
+        success(await instance.topicsList({ domain }, operator)).topics.find(
+          (row) => row.topic === topicA,
+        )?.active_waiters,
+      ).toBe(2);
+      expect(
+        success(await instance.topicPollers({ domain, topic: topicA }, creator))
+          .pollers,
+      ).toMatchObject([
+        { identity: worker.identity, worker: "worker-1", active: true },
+        { identity: worker.identity, worker: "worker-2", active: false },
+      ]);
+      // Wake one of the two shared waiters.
+      success(
+        await instance.create({ domain, topic: topicA, data: {} }, creator),
+      );
+      expect(await sameA).toBe("retry");
+      expect(
+        success(await instance.topicsList({ domain }, operator)).topics.find(
+          (row) => row.topic === topicA,
+        )?.active_waiters,
+      ).toBe(1);
+      expect(
+        success(await instance.topicPollers({ domain, topic: topicA }, creator))
+          .pollers,
+      ).toMatchObject([
+        { identity: worker.identity, worker: "worker-1", active: true },
+        { identity: worker.identity, worker: "worker-2", active: false },
+      ]);
+      // Wake the second shared waiter.
+      success(
+        await instance.create({ domain, topic: topicA, data: {} }, creator),
+      );
+      expect(await sameB).toBe("retry");
+      expect(
+        success(await instance.topicsList({ domain }, operator)).topics.find(
+          (row) => row.topic === topicA,
+        )?.active_waiters,
+      ).toBe(0);
+      expect(
+        success(await instance.topicPollers({ domain, topic: topicA }, creator))
+          .pollers,
+      ).toMatchObject([
+        { identity: worker.identity, worker: "worker-1", active: false },
+        { identity: worker.identity, worker: "worker-2", active: false },
+      ]);
     });
   });
 });

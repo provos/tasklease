@@ -126,6 +126,8 @@ class Builder {
     worker: string,
     polledSecondsAgo: number,
     ownedMinutesAgo: number | null,
+    renewedSecondsAgo: number | null = null,
+    active = false,
   ): Poller {
     return {
       identity,
@@ -133,6 +135,9 @@ class Builder {
       last_polled_at: this.now - polledSecondsAgo * 1000,
       last_owned_at:
         ownedMinutesAgo === null ? null : this.now - ownedMinutesAgo * MINUTE,
+      last_renewed_at:
+        renewedSecondsAgo === null ? null : this.now - renewedSecondsAgo * 1000,
+      active,
     };
   }
 
@@ -187,6 +192,7 @@ function topic(
   declared: boolean,
   tasks: TaskSummary[],
   pollers: Poller[],
+  activeWaiters?: number,
 ): SnapshotTopic {
   const waiting = tasks
     .filter((task) => task.state === "available")
@@ -197,6 +203,8 @@ function topic(
     held: tasks.length - waiting.length,
     oldest_available_at: waiting.length ? Math.min(...waiting) : null,
     declared,
+    active_waiters:
+      activeWaiters ?? pollers.filter((poller) => poller.active).length,
     pollers,
     tasks,
   };
@@ -410,7 +418,12 @@ function building(hours: number, now: number): Snapshot {
         b.poller("linux-1", "verify-b", 14, 40),
       ],
     ),
-    topic("verify/macos", true, [], [b.poller("mac-1", "verify-a", 22, 25)]),
+    topic(
+      "verify/macos",
+      true,
+      [],
+      [b.poller("mac-1", "verify-a", 22, 25, null, true)],
+    ),
     topic(
       "verify/windows",
       true,
@@ -421,9 +434,9 @@ function building(hours: number, now: number): Snapshot {
       "build/windows",
       true,
       [build],
-      [b.poller("windows-1", "build-a", 2_100, 35)],
+      [b.poller("windows-1", "build-a", 2_100, 35, 90)],
     ),
-    topic("advise", true, [], [b.poller("adviser", "opus", 9, 50)]),
+    topic("advise", true, [], [b.poller("adviser", "opus", 9, 50, null, true)]),
   ];
   const stats = [
     ...b.stats("verify/linux", hours, 6, 4, 9),

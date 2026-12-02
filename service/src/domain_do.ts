@@ -13,6 +13,7 @@ import type {
   MonitorSnapshotRequest,
   OwnRequest,
   OwnResponse,
+  Poller,
   ReadRequest,
   ReadResponse,
   RenewRequest,
@@ -35,6 +36,7 @@ import type { Caller, Result } from "./types";
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const KEY_RETENTION_MS = 7 * DAY;
+const POLLER_RETENTION_MS = 7 * DAY;
 const PAGE_SIZE = 500;
 const SNAPSHOT_CHUNK_BYTES = 64 * 1024;
 const SNAPSHOT_TTL = 5 * 60 * 1000;
@@ -77,6 +79,7 @@ type PollerRow = {
   worker: string;
   last_polled_at: number;
   last_owned_at: number | null;
+  last_renewed_at: number | null;
 };
 
 type TopicRow = {
@@ -122,6 +125,7 @@ const MAX_WAIT_ROUNDS = 20;
  */
 type Waiter = {
   identity: string;
+  worker: string;
   /** Topic that delivered the wake hint, or null while waiting. */
   hintedBy: string | null;
   /** Settles a parked waiter early; null while it is not parked. */
@@ -134,6 +138,8 @@ type TopicWaiters = {
   waiters: Set<Waiter>;
   /** Parked waiters per identity, for the per-identity limit. */
   identities: Map<string, number>;
+  /** Parked waiters per `${identity}/${worker}`, for O(1) Poller.active checks. */
+  workers: Map<string, number>;
   // setTimeout returns a number in Workers; null means no timer is armed.
   timer: ReturnType<typeof setTimeout> | null;
   /** When the armed timer fires. */
@@ -141,6 +147,11 @@ type TopicWaiters = {
   /** When the timer last fired; leases ending later have not been hinted. */
   checked: number;
 };
+
+function workerKey(identity: string, worker: string): string {
+  // `/` cannot appear in IdentityName, so this key is unambiguous.
+  return `${identity}/${worker}`;
+}
 
 /**
  * How a park call ended: `retry` (a task may be available; attempt the
@@ -244,12 +255,14 @@ export async function ownWithWait(
   }
 }
 
-const pollerQuery = `SELECT identity, worker, last_polled_at, last_owned_at FROM pollers
-  WHERE topic = ? AND last_polled_at >= ? ORDER BY identity, worker`;
+const pollerQuery = `SELECT identity, worker, last_polled_at, last_owned_at, last_renewed_at FROM pollers
+  WHERE topic = ? AND (last_polled_at >= ? OR last_renewed_at >= ?) ORDER BY identity, worker`;
 
 // Reuse the task aggregate for live topic names instead of scanning tasks twice.
 const topicQuery = `WITH topics AS (
-  SELECT topic FROM counts UNION SELECT topic FROM pollers WHERE last_polled_at >= ?
+  SELECT topic FROM counts
+  UNION SELECT topic FROM pollers WHERE last_polled_at >= ?
+  UNION SELECT topic FROM pollers WHERE last_renewed_at >= ?
   UNION SELECT topic FROM declared_topics
 ), counts AS (
   SELECT topic, SUM(lease_until <= ?) AS available, SUM(lease_until > ?) AS held,
@@ -364,6 +377,9 @@ const migrations = [
   ALTER TABLE stats_hourly ADD COLUMN completion_wait_ms_sum INTEGER NOT NULL DEFAULT 0;
   ALTER TABLE stats_hourly ADD COLUMN completion_after_claim_ms_sum INTEGER NOT NULL DEFAULT 0;
   ALTER TABLE stats_hourly ADD COLUMN completion_count INTEGER NOT NULL DEFAULT 0;`,
+  `ALTER TABLE pollers ADD COLUMN last_renewed_at INTEGER;
+  CREATE INDEX pollers_renewed ON pollers (last_renewed_at, topic)
+    WHERE last_renewed_at IS NOT NULL;`,
 ];
 
 export class DomainObject extends DurableObject<Env> {
@@ -555,15 +571,18 @@ export class DomainObject extends DurableObject<Env> {
     // Check all caps before registering the same waiter on each topic.
     const waiter: Waiter = {
       identity: caller.identity,
+      worker: caller.worker,
       hintedBy: null,
       wake: null,
     };
+    const wKey = workerKey(caller.identity, caller.worker);
     for (const topic of topics) {
       let state = this.waiting.get(topic);
       if (!state) {
         state = {
           waiters: new Set(),
           identities: new Map(),
+          workers: new Map(),
           timer: null,
           at: 0,
           checked: Date.now(),
@@ -575,6 +594,7 @@ export class DomainObject extends DurableObject<Env> {
         caller.identity,
         (state.identities.get(caller.identity) ?? 0) + 1,
       );
+      state.workers.set(wKey, (state.workers.get(wKey) ?? 0) + 1);
     }
     let retry = false;
     try {
@@ -650,6 +670,10 @@ export class DomainObject extends DurableObject<Env> {
     const count = (state.identities.get(waiter.identity) ?? 1) - 1;
     if (count > 0) state.identities.set(waiter.identity, count);
     else state.identities.delete(waiter.identity);
+    const wKey = workerKey(waiter.identity, waiter.worker);
+    const workerCount = (state.workers.get(wKey) ?? 1) - 1;
+    if (workerCount > 0) state.workers.set(wKey, workerCount);
+    else state.workers.delete(wKey);
     if (state.waiters.size === 0) {
       if (state.timer !== null) clearTimeout(state.timer);
       this.waiting.delete(topic);
@@ -754,6 +778,20 @@ export class DomainObject extends DurableObject<Env> {
         request.id,
         request.topic,
       );
+      if (
+        row.owner_identity !== null &&
+        row.owner_identity === caller.identity &&
+        row.owner_worker !== null &&
+        row.owned_at !== null
+      ) {
+        this.recordRenewal(
+          request.topic,
+          row.owner_identity,
+          row.owner_worker,
+          row.owned_at,
+          now,
+        );
+      }
       return { ok: true, task: task(row, request.domain) };
     });
     // A renewal can shorten a lease; keep the topic's expiry timer early enough.
@@ -889,15 +927,20 @@ export class DomainObject extends DurableObject<Env> {
     caller: Caller,
   ): Promise<Result<TopicsListResponse>> {
     return this.operation((now) => {
+      const cutoff = now - POLLER_RETENTION_MS;
       const topics = this.ctx.storage.sql
-        .exec<TopicRow>(topicQuery, now - 7 * DAY, now, now, now)
+        .exec<TopicRow>(topicQuery, cutoff, cutoff, now, now, now)
         .toArray()
         .filter(
           (row) =>
             (caller.operator || allows(caller.scopes, "read", row.topic)) &&
             (request.glob === undefined || matches(request.glob, row.topic)),
         )
-        .map((row) => ({ ...row, declared: row.declared === 1 }));
+        .map((row) => ({
+          ...row,
+          declared: row.declared === 1,
+          active_waiters: this.activeWaiters(row.topic),
+        }));
       return { ok: true, topics };
     });
   }
@@ -946,12 +989,16 @@ export class DomainObject extends DurableObject<Env> {
     caller: Caller,
   ): Promise<Result<TopicPollersResponse>> {
     void caller;
-    return this.operation((now) => ({
-      ok: true,
-      pollers: this.ctx.storage.sql
-        .exec<PollerRow>(pollerQuery, request.topic, now - 7 * DAY)
-        .toArray(),
-    }));
+    return this.operation((now) => {
+      const cutoff = now - POLLER_RETENTION_MS;
+      return {
+        ok: true,
+        pollers: this.ctx.storage.sql
+          .exec<PollerRow>(pollerQuery, request.topic, cutoff, cutoff)
+          .toArray()
+          .map((row) => this.pollerEntry(request.topic, row)),
+      };
+    });
   }
 
   async topicDeclare(
@@ -1036,10 +1083,12 @@ export class DomainObject extends DurableObject<Env> {
     writer.write(
       `{"ok":true,"domain":${JSON.stringify(request.domain)},"generated_at":${now},"topics":[`,
     );
+    const cutoff = now - POLLER_RETENTION_MS;
     let comma = false;
     for (const row of sql.exec<TopicRow>(
       topicQuery,
-      now - 7 * DAY,
+      cutoff,
+      cutoff,
       now,
       now,
       now,
@@ -1047,17 +1096,22 @@ export class DomainObject extends DurableObject<Env> {
       if (!visible(row.topic)) continue;
       if (comma) writer.write(",");
       comma = true;
-      const topic = { ...row, declared: row.declared === 1 };
+      const topic = {
+        ...row,
+        declared: row.declared === 1,
+        active_waiters: this.activeWaiters(row.topic),
+      };
       writer.write(JSON.stringify(topic).slice(0, -1) + ',"pollers":[');
       let pollerComma = false;
       for (const poller of sql.exec<PollerRow>(
         pollerQuery,
         row.topic,
-        now - 7 * DAY,
+        cutoff,
+        cutoff,
       )) {
         if (pollerComma) writer.write(",");
         pollerComma = true;
-        writer.write(JSON.stringify(poller));
+        writer.write(JSON.stringify(this.pollerEntry(row.topic, poller)));
       }
       const tasks = sql
         .exec<TaskMetadataRow>(
@@ -1199,9 +1253,11 @@ export class DomainObject extends DurableObject<Env> {
         "DELETE FROM create_keys WHERE created_at < ?",
         now - KEY_RETENTION_MS,
       );
+      const pollerCutoff = now - POLLER_RETENTION_MS;
       this.ctx.storage.sql.exec(
-        "DELETE FROM pollers WHERE last_polled_at < ?",
-        now - 7 * DAY,
+        "DELETE FROM pollers WHERE last_polled_at < ? AND (last_renewed_at IS NULL OR last_renewed_at < ?)",
+        pollerCutoff,
+        pollerCutoff,
       );
       this.ctx.storage.sql.exec(
         "DELETE FROM stats_hourly WHERE hour < ?",
@@ -1257,6 +1313,38 @@ export class DomainObject extends DurableObject<Env> {
       owned ? now : null,
       POLLER_REFRESH_MS,
     );
+  }
+
+  private recordRenewal(
+    topic: string,
+    identity: string,
+    worker: string,
+    ownedAt: number,
+    now: number,
+  ): void {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO pollers (topic, identity, worker, last_polled_at, last_owned_at, last_renewed_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(topic, identity, worker) DO UPDATE SET
+       last_renewed_at = excluded.last_renewed_at`,
+      topic,
+      identity,
+      worker,
+      ownedAt,
+      ownedAt,
+      now,
+    );
+  }
+
+  private activeWaiters(topic: string): number {
+    return this.waiting.get(topic)?.waiters.size ?? 0;
+  }
+
+  private pollerEntry(topic: string, row: PollerRow): Poller {
+    const state = this.waiting.get(topic);
+    const active =
+      (state?.workers.get(workerKey(row.identity, row.worker)) ?? 0) > 0;
+    return { ...row, active };
   }
 
   private findTask(topic: string, id: string): TaskRow | undefined {

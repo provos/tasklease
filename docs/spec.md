@@ -351,13 +351,20 @@ target topic), `too_large`.
 
 ### 4.7 Topics List
 
-`topics.list {domain, glob?}` → `[{topic, available, held, oldest_available_at, declared}]`
+`topics.list {domain, glob?}` → `[{topic, available, held, oldest_available_at, declared, active_waiters}]`
 
-Lists the topics in one domain that hold tasks, have pollers in the last 7
-days, or are declared (§4.12). Results are filtered by the caller's `read`
-scope. `domain` is required, so the call goes to exactly one Durable Object.
-To cover several domains, a client calls it once per domain from
-`identity.whoami` (§4.14).
+Lists the topics in one domain that hold tasks, have pollers active or renewed
+in the last 7 days, or are declared (§4.12). Results are filtered by the
+caller's `read` scope. `domain` is required, so the call goes to exactly one
+Durable Object. To cover several domains, a client calls it once per domain
+from `identity.whoami` (§4.14).
+
+`active_waiters` is the count of long-poll Own calls currently parked on the
+topic in the Durable Object's memory (nonnegative integer). It counts parked
+requests rather than unique `(identity, worker)` pairs, so it can exceed the
+number of `active: true` pollers when one worker runs multiple concurrent long
+polls, and a multi-topic Own increments `active_waiters` on each topic it waits
+on. See §4.9 for the transient caveats shared with `Poller.active`.
 
 ### 4.8 Tasks List
 
@@ -381,16 +388,41 @@ pages shows up on a later page.
 
 ### 4.9 Topic Pollers
 
-`topic.pollers {domain, topic}` → `[{identity, worker, last_polled_at, last_owned_at}]`
+`topic.pollers {domain, topic}` → `[{identity, worker, last_polled_at, last_owned_at, last_renewed_at, active}]`
 
-One entry per (identity, worker label) that has called Own on the topic in
-the last 7 days. This answers "is anyone serving `verify/windows`?" without a
-registration step. A worker that waits for local capacity before polling
-(§6.1) only shows up while it is able to take work. `tl request` uses it to
-warn when no worker is serving the topic. `last_polled_at` is accurate to
-about a minute: an empty Own refreshes it only once it is a minute old, so
-idle polls usually write nothing. A long wait records its start time, so a
-waiting worker remains listed. `last_owned_at` is exact.
+One entry per (identity, worker label) that has called Own or renewed its own
+task on the topic in the last 7 days. This answers "is anyone serving
+`verify/windows`?" without a registration step. A worker that waits for local
+capacity before polling (§6.1) only polls while it is able to take work.
+`tl request` uses it to warn when no worker is serving the topic.
+`last_polled_at` is accurate to about a minute: an empty Own refreshes it only
+once it is a minute old, so idle polls usually write nothing. A long wait
+records its start time, so a waiting worker remains listed. `last_owned_at` is
+exact.
+
+`last_renewed_at` is exact (or `null` if never renewed): whenever a task's
+owning identity calls Renew, the service updates `last_renewed_at` for the
+task's recorded `(topic, owner.identity, owner.worker)` without modifying
+`last_polled_at` or `last_owned_at`. An operator renewing another identity's
+task or an unowned task does not write to `pollers`. Poller rows and their
+topic presence are retained for 7 days from the newer of `last_polled_at` and
+`last_renewed_at`.
+
+`active` is `true` iff at least one long-poll Own call for that
+`(identity, worker)` is currently parked on the topic in the Durable Object's
+memory. `active` and `active_waiters` are positive-only live signals with
+specific caveats:
+
+- A worker paused waiting for local `Capacity` (§6.1) does not call Own and
+  always reports `active: false` even while healthy.
+- `active` can briefly flicker `false` during the short gap between consecutive
+  long-poll requests or during a claim retry.
+- An abruptly disconnected client's parked waiter can remain `active: true` for
+  up to 30 seconds until its wait expires; conversely, a Durable Object
+  eviction drops all in-memory waiters immediately (`active: false`,
+  `active_waiters: 0`) until clients reconnect.
+- `active_waiters` counts parked requests (not unique workers) and counts a
+  multi-topic Own on every topic it waits on.
 
 ### 4.10 Blob Put URL
 
@@ -436,7 +468,7 @@ the domain's own Durable Object, next to its tasks and pollers (§7.2).
 
 Errors: `invalid`, `forbidden`.
 
-### 4.13 Identity Add, Revoke, Rotate, List
+### 4.13 Identity Add, Update, Revoke, Rotate, List
 
 These operations need the admin token.
 
@@ -450,9 +482,31 @@ This is an append-only expansion of each glob as written. Manually owning
 an error topic does not also grant `create` on that topic; a manual Consume
 into it needs an explicit create grant.
 
-`identity.revoke {name}` → `{}`. The token stops working within 60 seconds:
-the Worker keeps token lookups in memory for up to that long (§7.1). Tasks
-the identity owns keep their leases and come back when those expire.
+`identity.update {name, domains?, scopes?, operator?}` → `{identity}`
+
+Updates an existing identity in place without changing its token hash,
+`created_at`, or `last_seen_at`, and returns the updated `IdentitySummary`
+(including post-expansion scopes). At least one mutable field (`domains`,
+`scopes`, or `operator`) must be supplied. `domains: []` is valid and
+quarantines the identity from all domains without revoking its token. When
+`scopes` is provided, it must be a complete `{create, own, read}` object and
+atomically replaces the stored scopes using the same `<glob>/error` expansion
+and 256-entry / 256-character limits as `identity.add`, preventing orphaned
+`<old-own>/error` grants.
+
+The handling Worker isolate evicts the updated identity from its local token
+cache immediately; globally, permission changes propagate within:
+
+- up to **60 seconds** across Worker isolates (token cache TTL, §7.1);
+- up to **90 seconds** worst-case for revoking `own` (60-second token cache
+  plus a 30-second already-parked long poll);
+- up to **5–6 minutes** for `tl monitor`'s cached domain list (`whoami`
+  refresh every 300 seconds plus the 60-second token cache).
+
+`identity.revoke {name}` → `{}`. Evicts the identity from the handling isolate
+at once and stops the token globally within 60 seconds: other Worker isolates
+keep token lookups in memory for up to that long (§7.1). Tasks the identity
+owns keep their leases and come back when those expire.
 
 `identity.rotate {name}` → `{token}`. Issues a new token and revokes the old
 one, on the same 60-second terms.
@@ -821,9 +875,11 @@ local stores in a coordinated deployment (see releasing.md).
 - **Token cache.** Every request needs its token resolved to an identity, and
   one Durable Object serves one request at a time, so the registry must not
   be asked on every call. Each Worker isolate keeps `sha256(token) → identity`
-  in memory for up to 60 seconds. A revoked or rotated token therefore keeps
-  working for up to 60 seconds (§4.13). An unknown token is not cached, so a
-  newly added identity works at once.
+  in memory for up to 60 seconds. Successful `identity.update`,
+  `identity.revoke`, and `identity.rotate` calls evict matching entries from
+  the handling isolate immediately, while other isolates observe changes
+  within 60 seconds (§4.13). An unknown token is not cached, so a newly added
+  identity works at once.
 - **`last_seen_at`.** A cache miss already calls the registry, so that same
   lookup sets the identity's `last_seen_at`, but only when the stored value
   is more than a minute old: most lookups only read, so the registry answers
@@ -852,9 +908,12 @@ CREATE TABLE create_keys (
 CREATE INDEX create_keys_expiry ON create_keys (created_at);
 CREATE TABLE pollers (
   topic TEXT, identity TEXT, worker TEXT,
-  last_polled_at INTEGER, last_owned_at INTEGER,
+  last_polled_at INTEGER, last_owned_at INTEGER, last_renewed_at INTEGER,
   PRIMARY KEY (topic, identity, worker)
 );
+CREATE INDEX pollers_expiry ON pollers (last_polled_at);
+CREATE INDEX pollers_renewed ON pollers (last_renewed_at, topic)
+  WHERE last_renewed_at IS NOT NULL;
 CREATE TABLE declared_topics (
   topic TEXT PRIMARY KEY, declared_by TEXT NOT NULL, declared_at INTEGER NOT NULL
 );

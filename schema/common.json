@@ -266,9 +266,29 @@
               "type": "null"
             }
           ]
+        },
+        "last_renewed_at": {
+          "anyOf": [
+            {
+              "$ref": "https://tasklease.dev/schema/common.json#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "active": {
+          "type": "boolean"
         }
       },
-      "required": ["identity", "worker", "last_polled_at", "last_owned_at"],
+      "required": [
+        "identity",
+        "worker",
+        "last_polled_at",
+        "last_owned_at",
+        "last_renewed_at",
+        "active"
+      ],
       "additionalProperties": false
     },
     "TopicSummary": {
@@ -298,6 +318,10 @@
         },
         "declared": {
           "type": "boolean"
+        },
+        "active_waiters": {
+          "type": "integer",
+          "minimum": 0
         }
       },
       "required": [
@@ -305,7 +329,8 @@
         "available",
         "held",
         "oldest_available_at",
-        "declared"
+        "declared",
+        "active_waiters"
       ],
       "additionalProperties": false
     },
@@ -465,6 +490,10 @@
         "declared": {
           "type": "boolean"
         },
+        "active_waiters": {
+          "type": "integer",
+          "minimum": 0
+        },
         "pollers": {
           "type": "array",
           "items": {
@@ -488,6 +517,7 @@
         "held",
         "oldest_available_at",
         "declared",
+        "active_waiters",
         "pollers",
         "tasks"
       ],

@@ -1,0 +1,16 @@
+{
+  "kind": "response",
+  "body": {
+    "ok": true,
+    "pollers": [
+      {
+        "identity": "linux-1",
+        "worker": "worker-1",
+        "last_polled_at": 1700000000000,
+        "last_owned_at": 1700000001000,
+        "last_renewed_at": 1700000060000,
+        "active": true
+      }
+    ]
+  }
+}

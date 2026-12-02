@@ -9,7 +9,6 @@
 import type {
   HourlyStats,
   MonitorSnapshotResponse,
-  Poller,
   TaskSummary,
 } from "../../service/src/generated/protocol.ts";
 import { duration } from "./format.ts";
@@ -18,6 +17,8 @@ import type { LocalRequest, Snapshot } from "./model.ts";
 const MINUTE = 60_000;
 /** Idle workers retry within 30–60 s (long poll, then poller throttling); three missed polls is silent. */
 export const LIVE_MS = 3 * MINUTE;
+/** WorkerLoop renews every 180 s by default; a recent renewal on a truncated queue keeps a worker busy. */
+export const RENEW_LIVE_MS = 4 * MINUTE;
 /** Ten minutes without a poll, while not busy, is down. */
 export const DOWN_MS = 10 * MINUTE;
 /** After a day, a worker is retired rather than down: listed, never alerted. */
@@ -48,6 +49,8 @@ export interface WorkerHealth {
   topics: string[];
   state: WorkerState;
   lastPolledAt: number;
+  lastRenewedAt: number | null;
+  active: boolean;
   /** The held task that makes the worker busy or lapsed. */
   task: (TaskSummary & { topic: string }) | null;
   generatedAt: number;
@@ -76,6 +79,8 @@ export interface TopicHealth {
   serving: number;
   /** Workers seen in the last day. */
   seen: number;
+  /** Long-poll Own calls currently parked on this topic. */
+  activeWaiters: number;
   averageWaitMs: number | null;
   tasks: TaskSummary[];
   truncated: boolean;
@@ -144,40 +149,102 @@ function pollState(quietMs: number): WorkerState {
   return quietMs > DOWN_MS ? "down" : "silent";
 }
 
+function workerPollState(
+  now: number,
+  lastPolledAt: number,
+  lastRenewedAt: number | null,
+): WorkerState {
+  const state = pollState(now - lastPolledAt);
+  // A worker running a >24 h task that renewed within the last day is down,
+  // not retired as inactive, when its lease lapses or renewals stop.
+  if (
+    state === "inactive" &&
+    lastRenewedAt !== null &&
+    now - lastRenewedAt <= INACTIVE_MS
+  ) {
+    return "down";
+  }
+  return state;
+}
+
+interface AggregatedPoller {
+  identity: string;
+  worker: string;
+  lastPolledAt: number;
+  lastRenewedAt: number | null;
+  active: boolean;
+  renewedBusy: boolean;
+  topics: string[];
+}
+
 function workerStates(
   domain: MonitorSnapshotResponse,
   workTopics: ReadonlySet<string>,
 ): WorkerHealth[] {
   const now = domain.generated_at;
   const held = heldBy(domain);
-  const pollers = new Map<string, { poller: Poller; topics: string[] }>();
+  const pollers = new Map<string, AggregatedPoller>();
   for (const topic of domain.topics) {
     if (!workTopics.has(topic.topic)) continue;
+    const topicTruncatedHeld = topic.truncated === true && topic.held > 0;
     for (const poller of topic.pollers) {
       const id = key(poller.identity, poller.worker);
+      // Defensive defaults keep an 0.8.0 monitor safe against 0.7.x servers.
+      const lastRenewedAt = poller.last_renewed_at ?? null;
+      const active = poller.active ?? false;
+      const topicRenewedBusy =
+        topicTruncatedHeld &&
+        lastRenewedAt !== null &&
+        now - lastRenewedAt <= RENEW_LIVE_MS;
       const entry = pollers.get(id);
-      if (!entry) pollers.set(id, { poller, topics: [topic.topic] });
-      else {
+      if (!entry) {
+        pollers.set(id, {
+          identity: poller.identity,
+          worker: poller.worker,
+          lastPolledAt: poller.last_polled_at,
+          lastRenewedAt,
+          active,
+          renewedBusy: topicRenewedBusy,
+          topics: [topic.topic],
+        });
+      } else {
         entry.topics.push(topic.topic);
-        if (poller.last_polled_at > entry.poller.last_polled_at)
-          entry.poller = poller;
+        entry.lastPolledAt = Math.max(
+          entry.lastPolledAt,
+          poller.last_polled_at,
+        );
+        if (lastRenewedAt !== null) {
+          entry.lastRenewedAt =
+            entry.lastRenewedAt === null
+              ? lastRenewedAt
+              : Math.max(entry.lastRenewedAt, lastRenewedAt);
+        }
+        entry.active = entry.active || active;
+        entry.renewedBusy = entry.renewedBusy || topicRenewedBusy;
       }
     }
   }
-  const workers = [...pollers].map(([id, { poller, topics }]): WorkerHealth => {
+  const workers = [...pollers].map(([id, entry]): WorkerHealth => {
     const task = held.get(id) ?? null;
-    const state: WorkerState = task
-      ? task.lease_until > now
+    const state: WorkerState =
+      task && task.lease_until > now
         ? "busy"
-        : "lapsed"
-      : pollState(now - poller.last_polled_at);
+        : entry.renewedBusy
+          ? "busy"
+          : task
+            ? "lapsed"
+            : entry.active
+              ? "live"
+              : workerPollState(now, entry.lastPolledAt, entry.lastRenewedAt);
     return {
       domain: domain.domain,
-      identity: poller.identity,
-      worker: poller.worker,
-      topics: topics.sort(),
+      identity: entry.identity,
+      worker: entry.worker,
+      topics: entry.topics.sort(),
       state,
-      lastPolledAt: poller.last_polled_at,
+      lastPolledAt: entry.lastPolledAt,
+      lastRenewedAt: entry.lastRenewedAt,
+      active: entry.active,
       task,
       generatedAt: now,
     };
@@ -210,7 +277,9 @@ function machines(workers: WorkerHealth[]): MachineHealth[] {
       // depends on when it last polled.
       const effective = (w: WorkerHealth): WorkerState =>
         w.state === "lapsed"
-          ? pollState(w.generatedAt - w.lastPolledAt)
+          ? w.active
+            ? "live"
+            : workerPollState(w.generatedAt, w.lastPolledAt, w.lastRenewedAt)
           : w.state;
       const has = (...states: WorkerState[]) =>
         members.some((w) => states.includes(effective(w)));
@@ -451,6 +520,7 @@ export function health(snapshot: Snapshot): Health {
           ["busy", "live", "waiting"].includes(s),
         ).length,
         seen: pollerStates.filter((s) => s !== "inactive").length,
+        activeWaiters: topic.active_waiters ?? 0,
         averageWaitMs: averageWait(
           domain.stats.filter((row) => row.topic === topic.topic),
         ),

@@ -16,6 +16,7 @@ export const requestValidators: {
   "identity.list": validators.validateIdentityListRequest,
   "identity.revoke": validators.validateIdentityRevokeRequest,
   "identity.rotate": validators.validateIdentityRotateRequest,
+  "identity.update": validators.validateIdentityUpdateRequest,
   "identity.whoami": validators.validateIdentityWhoamiRequest,
   "monitor.snapshot": validators.validateMonitorSnapshotRequest,
   own: validators.validateOwnRequest,

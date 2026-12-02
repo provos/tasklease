@@ -6,6 +6,33 @@ Release preparation and verification are documented in
 
 ## [Unreleased]
 
+### Added
+
+- Distinct poller renewal liveness (`Poller.last_renewed_at`) and live parked
+  waiter reporting (`Poller.active`, `TopicSummary.active_waiters`,
+  `SnapshotTopic.active_waiters`). `Renew` by the task's owning identity records
+  exact renewal timestamps for the task's recorded `(identity, worker)` without
+  mutating `last_polled_at`, and poller retention uses the newer of
+  `last_polled_at` and `last_renewed_at`. Monitor health aggregation now merges
+  multi-topic pollers independently, recognizes active parked waiters, and keeps
+  renewing workers healthy on truncated (>100-task) queues.
+- In-place identity editing via `POST /v1/identity.update`,
+  `Client.identity_update`, `tl identity update NAME`, and
+  `FakeBoard.update_identity`. Edits `domains`, `scopes` (atomic full
+  `{create, own, read}` replacement with `<glob>/error` expansion), and/or
+  `operator` without rotating tokens or losing `created_at`/`last_seen_at`, and
+  immediately invalidates the handling Worker isolate's token cache on
+  `identity.update`, `identity.revoke`, and `identity.rotate`.
+
+### Compatibility and deployment
+
+- `0.7.x` Python clients and `tl monitor` work unchanged against a `0.8.0`
+  service, and the `0.8.0` monitor defensively handles `0.7.x` snapshots missing
+  the new fields. External strict JSON-Schema validators pinned to `0.7.x`
+  (`additionalProperties: false`) should update to the `0.8.0` schemas.
+- Upgrading the Domain Durable Object automatically applies schema migration
+  version 6 → 7 (`pollers.last_renewed_at` column and partial index).
+
 ## [0.7.1] - 2026-11-22
 
 ### Added

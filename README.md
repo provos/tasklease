@@ -192,8 +192,8 @@ for the complete recovery sequence.
 
 ## Operator setup
 
-Set `TL_ADMIN_TOKEN` to the confirmed admin token to issue identities.
-`identity add`, `list`, `rotate` and `revoke` use this admin credential.
+Set `TL_ADMIN_TOKEN` to the confirmed admin token to issue and edit identities.
+`identity add`, `update`, `list`, `rotate` and `revoke` use this admin credential.
 Topic/task commands and `whoami` use an **identity token** from the client
 config or `TL_TOKEN`; setting `TL_ADMIN_TOKEN` does not authorize them.
 Service deployment also uses the admin credential for verification and recovery.

@@ -1,0 +1,16 @@
+{
+  "kind": "response",
+  "body": {
+    "ok": true,
+    "topics": [
+      {
+        "topic": "work/linux",
+        "available": 0,
+        "held": 1,
+        "oldest_available_at": null,
+        "declared": true,
+        "active_waiters": -1
+      }
+    ]
+  }
+}
