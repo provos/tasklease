@@ -21,6 +21,8 @@ import type {
   IdentityRevokeResponse,
   IdentityRotateRequest,
   IdentityRotateResponse,
+  IdentityUpdateRequest,
+  IdentityUpdateResponse,
   IdentityWhoamiRequest,
   IdentityWhoamiResponse,
   MonitorSnapshotRequest,
@@ -63,6 +65,8 @@ export const validateIdentityRevokeRequest: ValidateFunction<IdentityRevokeReque
 export const validateIdentityRevokeResponse: ValidateFunction<IdentityRevokeResponse>;
 export const validateIdentityRotateRequest: ValidateFunction<IdentityRotateRequest>;
 export const validateIdentityRotateResponse: ValidateFunction<IdentityRotateResponse>;
+export const validateIdentityUpdateRequest: ValidateFunction<IdentityUpdateRequest>;
+export const validateIdentityUpdateResponse: ValidateFunction<IdentityUpdateResponse>;
 export const validateIdentityWhoamiRequest: ValidateFunction<IdentityWhoamiRequest>;
 export const validateIdentityWhoamiResponse: ValidateFunction<IdentityWhoamiResponse>;
 export const validateMonitorSnapshotRequest: ValidateFunction<MonitorSnapshotRequest>;

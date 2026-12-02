@@ -52,8 +52,10 @@ MAX_WAIT_GRACE = 15.0
 WAIT_SERVICE_VERSION = (0, 4, 0)
 MULTI_TOPIC_SERVICE_VERSION = (0, 6, 0)
 IDEMPOTENCY_SERVICE_VERSION = (0, 5, 0)
-# The service's message for a request that fails its schema.
+IDENTITY_UPDATE_SERVICE_VERSION = (0, 8, 0)
+# The service's message for a request that fails its schema or route lookup.
 _INVALID_BODY = "Invalid request body"
+_UNKNOWN_OPERATION = "Unknown operation"
 # The version lookup explaining a refused long poll is brief.
 _VERSION_TIMEOUT = 10.0
 
@@ -75,6 +77,7 @@ _SUCCESS_FIELDS: dict[str, dict[str, type[object]]] = {
     "blob.put_url": {"key": str, "url": str, "expires_at": int},
     "blob.get_url": {"url": str, "expires_at": int},
     "identity.add": {"name": str, "token": str},
+    "identity.update": {"identity": dict},
     "identity.revoke": {},
     "identity.rotate": {"token": str},
     "identity.list": {"identities": list},
@@ -645,6 +648,25 @@ class Client:
 
     def identity_add(self, request: p.IdentityAddRequest) -> p.IdentityAddResponse:
         return cast(p.IdentityAddResponse, self._post("identity.add", request))
+
+    def identity_update(
+        self, request: p.IdentityUpdateRequest, *, timeout: float | None = None
+    ) -> p.IdentityUpdateResponse:
+        """Update an identity's domains, scopes, or operator flag in place."""
+        try:
+            return cast(
+                p.IdentityUpdateResponse,
+                self._post("identity.update", request, timeout=timeout),
+            )
+        except Invalid as error:
+            if type(error) is Invalid and str(error) == _UNKNOWN_OPERATION:
+                reported = self._older_service(IDENTITY_UPDATE_SERVICE_VERSION, timeout)
+                if reported is not None:
+                    raise Invalid(
+                        f"The tasklease service (version {reported}) does not "
+                        "support identity.update; upgrade to tasklease 0.8.0 or later"
+                    ) from error
+            raise
 
     def identity_revoke(
         self, request: p.IdentityRevokeRequest

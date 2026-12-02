@@ -59,6 +59,7 @@ export class IdentityCache {
     { identity: Identity; expires: number; bytes: number }
   >();
   private bytes = 0;
+  private generation = 0;
 
   constructor(private readonly now: () => number = Date.now) {}
 
@@ -69,6 +70,13 @@ export class IdentityCache {
   /** Conservative retained-memory estimate, bounded independently of count. */
   get retainedBytes(): number {
     return this.bytes;
+  }
+
+  deleteByName(name: string): void {
+    this.generation++;
+    for (const [hash, entry] of this.entries) {
+      if (entry.identity.name === name) this.remove(hash);
+    }
   }
 
   private remove(hash: string): void {
@@ -90,12 +98,17 @@ export class IdentityCache {
     this.purgeExpired(now);
     const cached = this.entries.get(hash);
     if (cached) return cached.identity;
+    const startedGeneration = this.generation;
     const identity = await lookup(hash);
     // Start the TTL before the lookup, so an in-flight lookup cannot extend it.
     const expires = now + CACHE_TTL_MS;
     const completedAt = this.now();
     this.purgeExpired(completedAt);
-    if (identity && completedAt < expires) {
+    if (
+      identity &&
+      completedAt < expires &&
+      this.generation === startedGeneration
+    ) {
       const bytes = entryBytes(hash, identity);
       // A legal identity charges under 1 MB. This guard keeps eviction finite
       // if one ever exceeds the whole budget: it authenticates uncached.
@@ -116,6 +129,10 @@ export class IdentityCache {
 }
 
 const identities = new IdentityCache();
+
+export function invalidateIdentity(name: string): void {
+  identities.deleteByName(name);
+}
 
 export async function authenticate(
   token: string | null,

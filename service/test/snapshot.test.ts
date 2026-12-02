@@ -298,6 +298,9 @@ describe("monitor snapshots", () => {
         expect(one.stats.map((row) => row.hour)).toEqual([hour]);
         expect(one.topics.map((row) => row.topic)).toEqual(["poller/current"]);
         expect(one.topics[0]!.pollers[0]!.last_owned_at).toBeNull();
+        expect(one.topics[0]!.pollers[0]!.last_renewed_at).toBeNull();
+        expect(one.topics[0]!.pollers[0]!.active).toBe(false);
+        expect(one.topics[0]!.active_waiters).toBe(0);
         const defaults = await snapshot(
           await instance.monitorSnapshot({ domain }, operator),
         );
@@ -420,7 +423,7 @@ describe("monitor snapshots", () => {
     await runInDurableObject(stub, (_instance, state) => {
       expect(
         state.storage.sql.exec("SELECT version FROM schema_version").one(),
-      ).toEqual({ version: 6 });
+      ).toEqual({ version: 7 });
       state.storage.sql.exec(
         "INSERT INTO monitor_snapshots (id, expires_at) VALUES ('orphan', ?)",
         Date.now() + DAY,

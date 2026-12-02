@@ -86,6 +86,8 @@ class Poller(TypedDict):
     worker: WorkerLabel
     last_polled_at: Timestamp
     last_owned_at: Timestamp | None
+    last_renewed_at: Timestamp | None
+    active: bool
 
 
 class TopicSummary(TypedDict):
@@ -94,6 +96,7 @@ class TopicSummary(TypedDict):
     held: int
     oldest_available_at: Timestamp | None
     declared: bool
+    active_waiters: int
 
 
 class TaskSummary(TypedDict):
@@ -114,6 +117,7 @@ class SnapshotTopic(TypedDict):
     held: int
     oldest_available_at: Timestamp | None
     declared: bool
+    active_waiters: int
     pollers: list[Poller]
     tasks: list[TaskSummary]
     truncated: NotRequired[Literal[True]]
@@ -235,6 +239,18 @@ class IdentityRotateRequest(TypedDict):
 class IdentityRotateResponse(TypedDict):
     ok: Literal[True]
     token: str
+
+
+class IdentityUpdateRequest(TypedDict):
+    name: IdentityName
+    domains: NotRequired[list[DomainName]]
+    scopes: NotRequired[Scopes]
+    operator: NotRequired[bool]
+
+
+class IdentityUpdateResponse(TypedDict):
+    ok: Literal[True]
+    identity: IdentitySummary
 
 
 class IdentityWhoamiRequest(TypedDict):
@@ -379,6 +395,8 @@ class ProtocolTypes(TypedDict):
     IdentityRevokeResponse: NotRequired[IdentityRevokeResponse]
     IdentityRotateRequest: NotRequired[IdentityRotateRequest]
     IdentityRotateResponse: NotRequired[IdentityRotateResponse]
+    IdentityUpdateRequest: NotRequired[IdentityUpdateRequest]
+    IdentityUpdateResponse: NotRequired[IdentityUpdateResponse]
     IdentityWhoamiRequest: NotRequired[IdentityWhoamiRequest]
     IdentityWhoamiResponse: NotRequired[IdentityWhoamiResponse]
     MonitorSnapshotRequest: NotRequired[MonitorSnapshotRequest]
@@ -470,6 +488,7 @@ OperationRequests = TypedDict(
         "identity.list": IdentityListRequest,
         "identity.revoke": IdentityRevokeRequest,
         "identity.rotate": IdentityRotateRequest,
+        "identity.update": IdentityUpdateRequest,
         "identity.whoami": IdentityWhoamiRequest,
         "monitor.snapshot": MonitorSnapshotRequest,
         "own": OwnRequest,
@@ -496,6 +515,7 @@ OperationResponses = TypedDict(
         "identity.list": IdentityListResponse,
         "identity.revoke": IdentityRevokeResponse,
         "identity.rotate": IdentityRotateResponse,
+        "identity.update": IdentityUpdateResponse,
         "identity.whoami": IdentityWhoamiResponse,
         "monitor.snapshot": MonitorSnapshotResponse,
         "own": OwnResponse,

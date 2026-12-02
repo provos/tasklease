@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tasklease.dev/schema/ops/identity.update.json",
+  "title": "IdentityUpdate",
+  "description": "POST /v1/identity.update. Responses are success envelopes; failures use common ErrorResponse.",
+  "$defs": {
+    "Request": {
+      "title": "IdentityUpdateRequest",
+      "type": "object",
+      "$comment": "At least one mutable field (domains, scopes, or operator) is required. When scopes is provided, runtime validation expands and deduplicates error grants and checks each final scope list has at most 256 entries and 256 characters per glob.",
+      "properties": {
+        "name": {
+          "$ref": "https://tasklease.dev/schema/common.json#/$defs/IdentityName"
+        },
+        "domains": {
+          "type": "array",
+          "items": {
+            "$ref": "https://tasklease.dev/schema/common.json#/$defs/DomainName"
+          },
+          "maxItems": 256
+        },
+        "scopes": {
+          "$ref": "https://tasklease.dev/schema/common.json#/$defs/Scopes"
+        },
+        "operator": {
+          "type": "boolean"
+        }
+      },
+      "required": ["name"],
+      "minProperties": 2,
+      "additionalProperties": false
+    },
+    "Response": {
+      "title": "IdentityUpdateResponse",
+      "type": "object",
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "identity": {
+          "$ref": "https://tasklease.dev/schema/common.json#/$defs/IdentitySummary"
+        }
+      },
+      "required": ["ok", "identity"],
+      "additionalProperties": false
+    }
+  }
+}

@@ -8,7 +8,8 @@
         "available": 0,
         "held": 1,
         "oldest_available_at": null,
-        "declared": true
+        "declared": true,
+        "active_waiters": 1
       }
     ]
   }

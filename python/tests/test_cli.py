@@ -115,6 +115,76 @@ def cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> CLI:
         (["identity", "list"], "identity.list", {}),
         (["identity", "revoke", "linux-1"], "identity.revoke", {"name": "linux-1"}),
         (["identity", "rotate", "linux-1"], "identity.rotate", {"name": "linux-1"}),
+        (
+            ["identity", "update", "linux-1", "--operator"],
+            "identity.update",
+            {"name": "linux-1", "operator": True},
+        ),
+        (
+            ["identity", "update", "linux-1", "--no-operator"],
+            "identity.update",
+            {"name": "linux-1", "operator": False},
+        ),
+        (
+            ["identity", "update", "linux-1", "--domain", "acme/a,acme/b"],
+            "identity.update",
+            {"name": "linux-1", "domains": ["acme/a", "acme/b"]},
+        ),
+        (
+            [
+                "identity",
+                "update",
+                "linux-1",
+                "--domain",
+                "acme/a",
+                "--domain",
+                "acme/b",
+            ],
+            "identity.update",
+            {"name": "linux-1", "domains": ["acme/a", "acme/b"]},
+        ),
+        (
+            ["identity", "update", "linux-1", "--domain", ""],
+            "identity.update",
+            {"name": "linux-1", "domains": []},
+        ),
+        (
+            [
+                "identity",
+                "update",
+                "linux-1",
+                "--create",
+                "",
+                "--own",
+                "",
+                "--read",
+                "",
+            ],
+            "identity.update",
+            {"name": "linux-1", "scopes": {"create": [], "own": [], "read": []}},
+        ),
+        (
+            [
+                "identity",
+                "update",
+                "linux-1",
+                "--create",
+                "reply/*",
+                "--own",
+                "work/linux",
+                "--read",
+                "",
+            ],
+            "identity.update",
+            {
+                "name": "linux-1",
+                "scopes": {
+                    "create": ["reply/*"],
+                    "own": ["work/linux"],
+                    "read": [],
+                },
+            },
+        ),
     ],
 )
 def test_identity_administration_uses_only_admin_environment_token(
@@ -185,6 +255,53 @@ def test_identity_add_reports_automatic_error_grants_on_stderr(
         "operator": True,
     }
     assert cli.requests[0].headers["authorization"] == f"Bearer {ADMIN_TOKEN}"
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (["identity", "update", "linux-1"], "Specify at least one"),
+        (
+            ["identity", "update", "linux-1", "--create", "reply/*"],
+            "requires --create, --own, and --read together",
+        ),
+        (
+            ["identity", "update", "linux-1", "--own", "work/linux", "--read", "**"],
+            "requires --create, --own, and --read together",
+        ),
+        (
+            ["identity", "update", "linux-1", "--domain", "acme,"],
+            "--domain contains an empty domain",
+        ),
+        (
+            ["identity", "update", "linux-1", "--domain", "", "--domain", "acme/a"],
+            "--domain contains an empty domain",
+        ),
+        (
+            [
+                "identity",
+                "update",
+                "linux-1",
+                "--create",
+                "reply/*,",
+                "--own",
+                "",
+                "--read",
+                "",
+            ],
+            "--create contains an empty glob",
+        ),
+    ],
+)
+def test_identity_update_rejects_noop_and_partial_scopes_locally(
+    cli: CLI,
+    capsys: pytest.CaptureFixture[str],
+    args: list[str],
+    expected: str,
+) -> None:
+    assert cli.run(args) == 1
+    assert expected in capsys.readouterr().err
+    assert cli.requests == []
 
 
 def test_whoami_uses_identity_token_and_outputs_only_json(

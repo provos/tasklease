@@ -4,10 +4,11 @@ import time
 from pathlib import Path
 from typing import cast
 from urllib.parse import quote, urlsplit
+from uuid import uuid4
 
 import pytest
 
-from conformance.support import ServiceTarget
+from conformance.support import ADMIN_TOKEN, ServiceTarget
 from tasklease.blobs import download_file, upload_file
 from tasklease.errors import Empty, Forbidden, Invalid, NotFound, TooLarge
 from tasklease.generated import protocol as p
@@ -677,3 +678,150 @@ def test_topics_list_uses_read_scopes_and_optional_glob(target: ServiceTarget) -
             )
             == 1
         )
+
+
+def test_renew_records_last_renewed_at_for_task_owner(target: ServiceTarget) -> None:
+    _, token = target.identity(create=("work/**",), own=("work/**",), read=("work/**",))
+    with (
+        target.client(token, "worker-1") as worker,
+        target.client(token, "diag-cli") as diag,
+    ):
+        worker.create({"domain": target.domain, "topic": "work/long", "data": {}})
+        task = worker.own(
+            {"domain": target.domain, "topic": "work/long", "hold_seconds": 60}
+        )["task"]
+        before = worker.topic_pollers({"domain": target.domain, "topic": "work/long"})[
+            "pollers"
+        ]
+        assert len(before) == 1
+        assert before[0]["worker"] == "worker-1"
+        assert before[0]["last_renewed_at"] is None
+        assert before[0]["active"] is False
+
+        time.sleep(0.02)
+        diag.renew(
+            {
+                "domain": target.domain,
+                "topic": "work/long",
+                "id": task["id"],
+                "hold_seconds": 60,
+            }
+        )
+        after = worker.topic_pollers({"domain": target.domain, "topic": "work/long"})[
+            "pollers"
+        ]
+        assert len(after) == 1
+        assert after[0]["worker"] == "worker-1"
+        assert after[0]["last_polled_at"] == before[0]["last_polled_at"]
+        assert after[0]["last_owned_at"] == before[0]["last_owned_at"]
+        assert before[0]["last_owned_at"] is not None
+        assert after[0]["last_renewed_at"] is not None
+        assert after[0]["last_renewed_at"] >= before[0]["last_owned_at"]
+
+        if target.board is None:
+            _, op_token = target.identity(create=(), own=(), read=(), operator=True)
+            with target.client(op_token, "op-worker") as op:
+                time.sleep(0.02)
+                op.renew(
+                    {
+                        "domain": target.domain,
+                        "topic": "work/long",
+                        "id": task["id"],
+                        "hold_seconds": 60,
+                    }
+                )
+            after_op = worker.topic_pollers(
+                {"domain": target.domain, "topic": "work/long"}
+            )["pollers"]
+            assert after_op == after
+
+
+def test_identity_update_edits_in_place_and_preserves_token(
+    target: ServiceTarget,
+) -> None:
+    target.require("identity.update")
+    name = "upd-" + uuid4().hex[:16]
+    with target.client(ADMIN_TOKEN) as admin:
+        added = admin.identity_add(
+            {
+                "name": name,
+                "domains": [target.domain],
+                "scopes": {
+                    "create": ["done/*"],
+                    "own": ["work/old"],
+                    "read": ["work/*"],
+                },
+                "operator": False,
+            }
+        )
+        try:
+            with target.client(added["token"], "worker-u") as user:
+                assert user.identity_whoami({})["scopes"]["create"] == [
+                    "done/*",
+                    "work/old/error",
+                ]
+                user.create(
+                    {"domain": target.domain, "topic": "work/old/error", "data": {}}
+                )
+
+                updated = admin.identity_update(
+                    {
+                        "name": name,
+                        "scopes": {
+                            "create": ["reply/*"],
+                            "own": ["work/new"],
+                            "read": ["status/*"],
+                        },
+                    }
+                )["identity"]
+                assert updated["domains"] == [target.domain]
+                assert updated["operator"] is False
+                assert updated["scopes"] == {
+                    "create": ["reply/*", "work/new/error"],
+                    "own": ["work/new"],
+                    "read": ["status/*"],
+                }
+                assert updated["last_seen_at"] is not None
+
+                # Same token immediately observes the updated scopes on the isolate.
+                assert user.identity_whoami({})["scopes"] == updated["scopes"]
+                with pytest.raises(Forbidden):
+                    user.create(
+                        {
+                            "domain": target.domain,
+                            "topic": "work/old/error",
+                            "data": {},
+                        }
+                    )
+                user.create(
+                    {"domain": target.domain, "topic": "work/new/error", "data": {}}
+                )
+
+                quarantined = admin.identity_update(
+                    {"name": name, "domains": [], "operator": True}
+                )["identity"]
+                assert quarantined["domains"] == []
+                assert quarantined["operator"] is True
+                with pytest.raises(Forbidden):
+                    user.topics_list({"domain": target.domain})
+
+                restored = admin.identity_update(
+                    {"name": name, "domains": [target.domain]}
+                )["identity"]
+                assert restored["domains"] == [target.domain]
+                assert restored["operator"] is True
+                user.topic_declare(
+                    {"domain": target.domain, "topic": "work/new", "declared": True}
+                )
+
+            with pytest.raises(NotFound):
+                admin.identity_update(
+                    {"name": "missing-" + uuid4().hex[:12], "operator": True}
+                )
+            with pytest.raises(Invalid):
+                admin.identity_update(cast(p.IdentityUpdateRequest, {"name": name}))
+        finally:
+            try:
+                admin.identity_revoke({"name": name})
+            except NotFound:
+                pass

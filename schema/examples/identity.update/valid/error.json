@@ -1,0 +1,10 @@
+{
+  "kind": "error",
+  "body": {
+    "ok": false,
+    "error": {
+      "code": "not_found",
+      "message": "not_found"
+    }
+  }
+}

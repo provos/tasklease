@@ -179,4 +179,239 @@ describe("operator health", () => {
     expect(summarize({ nested: { a: 1 } })).toBe("{…}");
     expect(summarize({ note: "x".repeat(70) })).toBe(`note ${"x".repeat(57)}…`);
   });
+
+  it("handles 0.7.x snapshots missing last_renewed_at, active, and active_waiters", () => {
+    const value = mockSnapshot("busy", 24, NOW);
+    for (const topic of value.domains[0].topics) {
+      delete (topic as unknown as Record<string, unknown>).active_waiters;
+      for (const poller of topic.pollers) {
+        delete (poller as unknown as Record<string, unknown>).last_renewed_at;
+        delete (poller as unknown as Record<string, unknown>).active;
+      }
+    }
+    const result = health(value);
+    expect(
+      result.topics.every(
+        (t) => Number.isFinite(t.activeWaiters) && t.activeWaiters === 0,
+      ),
+    ).toBe(true);
+    expect(
+      result.machines.every((m) =>
+        m.workers.every((w) => w.lastRenewedAt === null && w.active === false),
+      ),
+    ).toBe(true);
+  });
+
+  it("aggregates multi-topic pollers independently and treats active or truncated-renewing workers as healthy", () => {
+    const value = mockSnapshot("empty", 24, NOW);
+    value.domains[0].topics = [
+      {
+        topic: "work/a",
+        available: 120,
+        held: 1,
+        oldest_available_at: NOW - 120_000,
+        declared: true,
+        active_waiters: 0,
+        truncated: true,
+        pollers: [
+          {
+            identity: "host-1",
+            worker: "worker-1",
+            last_polled_at: NOW - 20 * 60_000,
+            last_owned_at: NOW - 20 * 60_000,
+            last_renewed_at: NOW - 190_000, // within 4m RENEW_LIVE_MS (> 180s renew_every)
+            active: false,
+          },
+        ],
+        tasks: [],
+      },
+      {
+        topic: "work/b",
+        available: 0,
+        held: 0,
+        oldest_available_at: null,
+        declared: true,
+        active_waiters: 1,
+        pollers: [
+          {
+            identity: "host-1",
+            worker: "worker-1",
+            // Newer last_polled_at on work/b must NOT clobber work/a's last_renewed_at!
+            last_polled_at: NOW - 15 * 60_000,
+            last_owned_at: null,
+            last_renewed_at: null,
+            active: false,
+          },
+          {
+            identity: "host-2",
+            worker: "worker-2",
+            last_polled_at: NOW - 15 * 60_000,
+            last_owned_at: null,
+            last_renewed_at: null,
+            active: true,
+          },
+        ],
+        tasks: [],
+      },
+    ];
+    const result = health(value);
+    const host1 = result.machines.find((m) => m.identity === "host-1")!;
+    expect(host1.state).toBe("busy");
+    expect(host1.workers[0]).toMatchObject({
+      state: "busy",
+      lastPolledAt: NOW - 15 * 60_000,
+      lastRenewedAt: NOW - 190_000,
+      active: false,
+    });
+    const host2 = result.machines.find((m) => m.identity === "host-2")!;
+    expect(host2.state).toBe("live");
+    expect(host2.workers[0]).toMatchObject({
+      state: "live",
+      lastPolledAt: NOW - 15 * 60_000,
+      active: true,
+    });
+    expect(result.topics.find((t) => t.topic === "work/b")!.activeWaiters).toBe(
+      1,
+    );
+    expect(result.alerts).toEqual([]);
+  });
+
+  it("does not cross-contaminate truncated queues, expired renewals, or held=0 topics", () => {
+    const value = mockSnapshot("empty", 24, NOW);
+    value.domains[0].topics = [
+      {
+        topic: "work/truncated-other",
+        available: 120,
+        held: 1,
+        oldest_available_at: NOW - 60_000,
+        declared: true,
+        active_waiters: 0,
+        truncated: true,
+        pollers: [
+          {
+            identity: "host-cross",
+            worker: "worker-1",
+            last_polled_at: NOW - 20 * 60_000,
+            last_owned_at: null,
+            last_renewed_at: null,
+            active: false,
+          },
+          {
+            identity: "host-expired",
+            worker: "worker-1",
+            last_polled_at: NOW - 20 * 60_000,
+            last_owned_at: NOW - 20 * 60_000,
+            last_renewed_at: NOW - 5 * 60_000,
+            active: false,
+          },
+        ],
+        tasks: [],
+      },
+      {
+        topic: "work/untruncated-done",
+        available: 0,
+        held: 0,
+        oldest_available_at: null,
+        declared: true,
+        active_waiters: 0,
+        pollers: [
+          {
+            identity: "host-cross",
+            worker: "worker-1",
+            last_polled_at: NOW - 20 * 60_000,
+            last_owned_at: NOW - 20 * 60_000,
+            last_renewed_at: NOW - 60_000,
+            active: false,
+          },
+        ],
+        tasks: [],
+      },
+      {
+        topic: "work/truncated-no-held",
+        available: 120,
+        held: 0,
+        oldest_available_at: NOW - 60_000,
+        declared: true,
+        active_waiters: 0,
+        truncated: true,
+        pollers: [
+          {
+            identity: "host-noheld",
+            worker: "worker-1",
+            last_polled_at: NOW - 20 * 60_000,
+            last_owned_at: NOW - 20 * 60_000,
+            last_renewed_at: NOW - 60_000,
+            active: false,
+          },
+        ],
+        tasks: [],
+      },
+    ];
+    const result = health(value);
+    const byIdentity = Object.fromEntries(
+      result.machines.map((m) => [m.identity, m.state]),
+    );
+    expect(byIdentity).toEqual({
+      "host-cross": "down",
+      "host-expired": "down",
+      "host-noheld": "down",
+    });
+  });
+
+  it("keeps a worker busy when renewing a truncated task despite a visible lapsed task, and alerts >24h renewed workers as down", () => {
+    const value = mockSnapshot("empty", 24, NOW);
+    const dayMs = 24 * 60 * 60_000;
+    value.domains[0].topics = [
+      {
+        topic: "work/truncated",
+        available: 100,
+        held: 1,
+        oldest_available_at: NOW - 60_000,
+        declared: true,
+        active_waiters: 0,
+        truncated: true,
+        pollers: [
+          {
+            identity: "host-busy",
+            worker: "worker-1",
+            last_polled_at: NOW - 20 * 60_000,
+            last_owned_at: NOW - 20 * 60_000,
+            last_renewed_at: NOW - 60_000,
+            active: false,
+          },
+          {
+            identity: "host-longjob",
+            worker: "worker-1",
+            last_polled_at: NOW - dayMs - 60_000,
+            last_owned_at: NOW - dayMs - 60_000,
+            last_renewed_at: NOW - 15 * 60_000,
+            active: false,
+          },
+        ],
+        tasks: [
+          {
+            id: "t_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            origin_id: "t_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            created_at: NOW - 30 * 60_000,
+            lease_until: NOW - 5 * 60_000,
+            owned_count: 1,
+            creator: "agent-1",
+            owner: { identity: "host-busy", worker: "worker-1" },
+            owned_at: NOW - 25 * 60_000,
+            state: "available",
+          },
+        ],
+      },
+    ];
+    const result = health(value);
+    const busy = result.machines.find((m) => m.identity === "host-busy")!;
+    expect(busy.state).toBe("busy");
+    expect(busy.workers[0]!.state).toBe("busy");
+    const longJob = result.machines.find((m) => m.identity === "host-longjob")!;
+    expect(longJob.state).toBe("down");
+    expect(longJob.workers[0]!.state).toBe("down");
+    expect(result.alerts.some((a) => a.subject === "host-longjob down")).toBe(
+      true,
+    );
+  });
 });

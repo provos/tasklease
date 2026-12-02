@@ -46,15 +46,24 @@ def test_long_poll_wakes_promptly_on_create(
 
         thread = threading.Thread(target=own)
         thread.start()
-        # The poll is recorded before it parks. Once it is listed, give it
-        # time to park, so the Create below must reach it through a wakeup.
+        # The poll is recorded before it parks. Wait until it is parked (active),
+        # so the Create below must reach it through a wakeup.
         listed = time.monotonic() + 10
-        while not creator.topic_pollers({"domain": domain, "topic": "work/wait"})[
-            "pollers"
-        ]:
+        while not any(
+            poller["active"]
+            for poller in creator.topic_pollers(
+                {"domain": domain, "topic": "work/wait"}
+            )["pollers"]
+        ):
             assert time.monotonic() < listed
             time.sleep(0.05)
-        time.sleep(0.5)
+        topics_while_parked = {
+            row["topic"]: row["active_waiters"]
+            for row in creator.topics_list({"domain": domain})["topics"]
+        }
+        assert topics_while_parked["work/wait"] == 1
+        if multi:
+            assert topics_while_parked["work/other"] == 1
         assert thread.is_alive()
         created_at = time.monotonic()
         created = creator.create(
@@ -69,7 +78,18 @@ def test_long_poll_wakes_promptly_on_create(
             poller = creator.topic_pollers({"domain": domain, "topic": "work/other"})[
                 "pollers"
             ][0]
-            assert poller["worker"] == "waiter" and poller["last_owned_at"] is None
+            assert (
+                poller["worker"] == "waiter"
+                and poller["last_owned_at"] is None
+                and poller["active"] is False
+            )
+        topics_after = {
+            row["topic"]: row["active_waiters"]
+            for row in creator.topics_list({"domain": domain})["topics"]
+        }
+        assert topics_after["work/wait"] == 0
+        if multi:
+            assert topics_after["work/other"] == 0
         assert task["topic"] == "work/wait"
         assert task["id"] != created
         assert task["data"] == {"n": 1}

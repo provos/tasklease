@@ -1,5 +1,5 @@
 import type { ValidateFunction } from "ajv";
-import { authenticate, bearerToken, isAdmin } from "./auth";
+import { authenticate, bearerToken, invalidateIdentity, isAdmin } from "./auth";
 import { MAX_BLOB_SIZE, blobGetUrl, blobPutUrl } from "./blobs";
 import { failure, respond } from "./errors";
 import type {
@@ -129,6 +129,25 @@ function adminRoute<T>(
   };
 }
 
+function identityMutationRoute<T extends { name: string }>(
+  validator: ValidateFunction<T>,
+  run: (body: T, env: Env) => Promise<Outcome>,
+): Route {
+  return adminRoute(validator, async (body, env) => {
+    try {
+      const outcome = await run(body, env);
+      if (!(outcome instanceof Response) && outcome.ok) {
+        invalidateIdentity(body.name);
+      }
+      return outcome;
+    } catch (error) {
+      // An ambiguous RPC failure may still have committed; drop cached state.
+      invalidateIdentity(body.name);
+      throw error;
+    }
+  });
+}
+
 function identityRoute<T>(validator: ValidateFunction<T>, run: Run<T>): Route {
   return {
     admin: false,
@@ -252,11 +271,15 @@ const routes: Record<Operation, Route> = {
     validators.validateIdentityAddRequest,
     (body, env) => env.REGISTRY.getByName("registry").add(body),
   ),
-  "identity.revoke": adminRoute(
+  "identity.update": identityMutationRoute(
+    validators.validateIdentityUpdateRequest,
+    (body, env) => env.REGISTRY.getByName("registry").update(body),
+  ),
+  "identity.revoke": identityMutationRoute(
     validators.validateIdentityRevokeRequest,
     (body, env) => env.REGISTRY.getByName("registry").revoke(body),
   ),
-  "identity.rotate": adminRoute(
+  "identity.rotate": identityMutationRoute(
     validators.validateIdentityRotateRequest,
     (body, env) => env.REGISTRY.getByName("registry").rotate(body),
   ),

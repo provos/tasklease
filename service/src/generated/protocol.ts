@@ -70,6 +70,8 @@ export interface ProtocolTypes {
   IdentityRevokeResponse?: IdentityRevokeResponse;
   IdentityRotateRequest?: IdentityRotateRequest;
   IdentityRotateResponse?: IdentityRotateResponse;
+  IdentityUpdateRequest?: IdentityUpdateRequest;
+  IdentityUpdateResponse?: IdentityUpdateResponse;
   IdentityWhoamiRequest?: IdentityWhoamiRequest;
   IdentityWhoamiResponse?: IdentityWhoamiResponse;
   MonitorSnapshotRequest?: MonitorSnapshotRequest;
@@ -155,6 +157,8 @@ export interface Poller {
   worker: WorkerLabel;
   last_polled_at: Timestamp;
   last_owned_at: Timestamp | null;
+  last_renewed_at: Timestamp | null;
+  active: boolean;
 }
 export interface TopicSummary {
   topic: TopicName;
@@ -162,6 +166,7 @@ export interface TopicSummary {
   held: number;
   oldest_available_at: Timestamp | null;
   declared: boolean;
+  active_waiters: number;
 }
 export interface Task {
   id: TaskId;
@@ -193,6 +198,7 @@ export interface SnapshotTopic {
   held: number;
   oldest_available_at: Timestamp | null;
   declared: boolean;
+  active_waiters: number;
   pollers: Poller[];
   /**
    * @maxItems 100
@@ -560,6 +566,19 @@ export interface IdentityRotateResponse {
   ok: true;
   token: string;
 }
+export interface IdentityUpdateRequest {
+  name: IdentityName;
+  /**
+   * @maxItems 256
+   */
+  domains?: DomainName[];
+  scopes?: Scopes;
+  operator?: boolean;
+}
+export interface IdentityUpdateResponse {
+  ok: true;
+  identity: IdentitySummary;
+}
 export type IdentityWhoamiRequest = Record<string, never>;
 export interface IdentityWhoamiResponse {
   ok: true;
@@ -813,6 +832,7 @@ export interface OperationRequests {
   "identity.list": IdentityListRequest;
   "identity.revoke": IdentityRevokeRequest;
   "identity.rotate": IdentityRotateRequest;
+  "identity.update": IdentityUpdateRequest;
   "identity.whoami": IdentityWhoamiRequest;
   "monitor.snapshot": MonitorSnapshotRequest;
   own: OwnRequest;
@@ -834,6 +854,7 @@ export interface OperationResponses {
   "identity.list": IdentityListResponse;
   "identity.revoke": IdentityRevokeResponse;
   "identity.rotate": IdentityRotateResponse;
+  "identity.update": IdentityUpdateResponse;
   "identity.whoami": IdentityWhoamiResponse;
   "monitor.snapshot": MonitorSnapshotResponse;
   own: OwnResponse;

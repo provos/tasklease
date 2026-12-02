@@ -9,10 +9,12 @@ import type {
   IdentityAddResponse,
   IdentityListResponse,
   IdentityRotateResponse,
+  IdentityUpdateResponse,
 } from "../src/generated/protocol";
 import {
   validateIdentityAddResponse,
   validateIdentityListResponse,
+  validateIdentityUpdateResponse,
 } from "../src/generated/validators.js";
 
 const emptyScopes = { create: [], own: [], read: [] };
@@ -253,6 +255,40 @@ describe("authentication primitives", () => {
       }),
     ).toBe(identity);
     expect(cache.size).toBe(0);
+  });
+
+  it("evicts entries by identity name and reclaims their byte charge", async () => {
+    const cache = new IdentityCache(() => 0);
+    const other: Identity = { ...identity, name: "other-identity" };
+    await cache.resolve("hash-a", async () => identity);
+    await cache.resolve("hash-b", async () => other);
+    const otherMeasurement = new IdentityCache(() => 0);
+    await otherMeasurement.resolve("hash-b", async () => other);
+
+    cache.deleteByName(identity.name);
+    expect(cache.size).toBe(1);
+    expect(cache.retainedBytes).toBe(otherMeasurement.retainedBytes);
+    const lookup = vi.fn(async (): Promise<Identity | null> => null);
+    expect(await cache.resolve("hash-a", lookup)).toBeNull();
+    expect(await cache.resolve("hash-b", lookup)).toBe(other);
+    expect(lookup).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not cache an in-flight lookup that raced with deleteByName", async () => {
+    const cache = new IdentityCache(() => 0);
+    let finishLookup!: (value: Identity) => void;
+    const inflight = cache.resolve(
+      "hash-race",
+      () =>
+        new Promise<Identity>((resolve) => {
+          finishLookup = resolve;
+        }),
+    );
+    cache.deleteByName(identity.name);
+    finishLookup(identity);
+    expect(await inflight).toBe(identity);
+    expect(cache.size).toBe(0);
+    expect(cache.retainedBytes).toBe(0);
   });
 });
 
@@ -508,6 +544,172 @@ describe("registry HTTP and persistence", () => {
     );
     const replacement = await add({ name: added.name });
     expect(replacement.token).not.toBe(rotated.token);
+  });
+
+  it("updates identity domains, scopes, and operator in place without rotating the token", async () => {
+    const added = await add({
+      domains: ["acme"],
+      scopes: { create: ["reply/*"], own: ["work/old"], read: ["work/**"] },
+      operator: false,
+    });
+    // Populate both last_seen_at and the Worker isolate's IdentityCache.
+    const initialWhoami = await post(
+      "identity.whoami",
+      {},
+      added.token,
+      "worker",
+    );
+    expect(initialWhoami.status).toBe(200);
+    expect(await initialWhoami.json<Identity>()).toMatchObject({
+      domains: ["acme"],
+      scopes: {
+        create: ["reply/*", "work/old/error"],
+        own: ["work/old"],
+        read: ["work/**"],
+      },
+      operator: false,
+    });
+    const listBefore = await (
+      await post("identity.list", {})
+    ).json<IdentityListResponse>();
+    const summaryBefore = listBefore.identities.find(
+      (item) => item.name === added.name,
+    )!;
+    expect(summaryBefore.last_seen_at).not.toBeNull();
+
+    // Update scopes atomically: old `work/old/error` grant is replaced cleanly.
+    const updatedScopesRes = await post("identity.update", {
+      name: added.name,
+      scopes: { create: ["done/*"], own: ["work/new"], read: ["status/*"] },
+    });
+    expect(updatedScopesRes.status).toBe(200);
+    const updatedScopes: unknown = await updatedScopesRes.json();
+    expect(validateIdentityUpdateResponse(updatedScopes)).toBe(true);
+    expect(updatedScopes).toEqual({
+      ok: true,
+      identity: {
+        name: added.name,
+        domains: ["acme"],
+        scopes: {
+          create: ["done/*", "work/new/error"],
+          own: ["work/new"],
+          read: ["status/*"],
+        },
+        operator: false,
+        created_at: summaryBefore.created_at,
+        last_seen_at: summaryBefore.last_seen_at,
+      },
+    });
+    // Same token reflects the update immediately via local cache invalidation.
+    const afterScopesWhoami = await (
+      await post("identity.whoami", {}, added.token, "worker")
+    ).json<Identity>();
+    expect(afterScopesWhoami.scopes).toEqual({
+      create: ["done/*", "work/new/error"],
+      own: ["work/new"],
+      read: ["status/*"],
+    });
+
+    // Update domains to [] (quarantine) and promote to operator.
+    const updatedDomainOpRes = await post("identity.update", {
+      name: added.name,
+      domains: [],
+      operator: true,
+    });
+    expect(updatedDomainOpRes.status).toBe(200);
+    const updatedDomainOp =
+      await updatedDomainOpRes.json<IdentityUpdateResponse>();
+    expect(updatedDomainOp.identity.domains).toEqual([]);
+    expect(updatedDomainOp.identity.operator).toBe(true);
+    expect(updatedDomainOp.identity.scopes).toEqual({
+      create: ["done/*", "work/new/error"],
+      own: ["work/new"],
+      read: ["status/*"],
+    });
+    expect(
+      await (await post("identity.whoami", {}, added.token, "worker")).json(),
+    ).toMatchObject({ domains: [], operator: true });
+
+    // Token hash in storage is unchanged.
+    await runInDurableObject(
+      env.REGISTRY.getByName("registry"),
+      async (_instance, state) => {
+        const rows = state.storage.sql
+          .exec<{ token_hash: string }>(
+            "SELECT token_hash FROM identities WHERE name = ?",
+            added.name,
+          )
+          .toArray();
+        expect(rows).toEqual([{ token_hash: await hashToken(added.token) }]);
+      },
+    );
+
+    // Rejects no-op, partial scopes, expanded limit overflow, non-admin, and missing identity.
+    expect((await post("identity.update", { name: added.name })).status).toBe(
+      400,
+    );
+    expect(
+      (
+        await post("identity.update", {
+          name: added.name,
+          scopes: { create: ["a"] },
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await post("identity.update", {
+          name: added.name,
+          scopes: {
+            create: Array.from({ length: 256 }, (_, i) => `t-${i}`),
+            own: ["work"],
+            read: [],
+          },
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await post("identity.update", {
+          name: added.name,
+          scopes: { create: [], own: ["a".repeat(251)], read: [] },
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await post(
+          "identity.update",
+          { name: added.name, operator: false },
+          added.token,
+        )
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await post("identity.update", {
+          name: `missing-${crypto.randomUUID()}`,
+          operator: true,
+        })
+      ).status,
+    ).toBe(404);
+
+    // Local isolate cache is also invalidated on rotate and revoke.
+    const rotated = await (
+      await post("identity.rotate", { name: added.name })
+    ).json<IdentityRotateResponse>();
+    expect(
+      (await post("identity.whoami", {}, added.token, "worker")).status,
+    ).toBe(401);
+    expect(
+      (await post("identity.whoami", {}, rotated.token, "worker")).status,
+    ).toBe(200);
+    expect((await post("identity.revoke", { name: added.name })).status).toBe(
+      200,
+    );
+    expect(
+      (await post("identity.whoami", {}, rotated.token, "worker")).status,
+    ).toBe(401);
   });
 
   it("returns bounded internal pages with correct empty and row-count continuations", async () => {

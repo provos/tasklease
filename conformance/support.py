@@ -15,6 +15,7 @@ from tasklease.testing import FakeBoard
 ADMIN_TOKEN = "conformance-admin-fake-secret"
 _FAKE_UNSUPPORTED = {
     "identity.add",
+    "identity.update",
     "identity.revoke",
     "identity.rotate",
     "identity.list",

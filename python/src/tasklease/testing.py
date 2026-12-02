@@ -12,7 +12,6 @@ from __future__ import annotations
 import base64
 import binascii
 import calendar
-import copy
 import json
 import math
 import re
@@ -28,6 +27,7 @@ from types import MappingProxyType
 from typing import (
     Literal,
     NotRequired,
+    TypedDict,
     cast,
     get_origin,
     get_type_hints,
@@ -321,6 +321,45 @@ class _BlobGrant:
     size: int | None = None
 
 
+class _StoredPoller(TypedDict):
+    identity: str
+    worker: str
+    last_polled_at: int
+    last_owned_at: int | None
+    last_renewed_at: int | None
+
+
+def _poller_recent(poller: _StoredPoller, cutoff: int) -> bool:
+    return poller["last_polled_at"] >= cutoff or (
+        poller["last_renewed_at"] is not None and poller["last_renewed_at"] >= cutoff
+    )
+
+
+def _build_scopes(
+    *,
+    create: Iterable[str] = (),
+    own: Iterable[str] = (),
+    read: Iterable[str] = (),
+) -> p.Scopes:
+    scopes: p.Scopes = {
+        "create": list(create),
+        "own": list(own),
+        "read": list(read),
+    }
+    if any(
+        len(grants) > 256 or any(not is_topic_glob(grant) for grant in grants)
+        for grants in (scopes["create"], scopes["own"], scopes["read"])
+    ):
+        raise ValueError("Invalid identity or scope")
+    expanded = list(
+        dict.fromkeys([*scopes["create"], *(g + "/error" for g in scopes["own"])])
+    )
+    if len(expanded) > 256 or any(len(glob) > 256 for glob in expanded):
+        raise ValueError("Expanded create scope exceeds protocol limits")
+    scopes["create"] = expanded
+    return scopes
+
+
 @dataclass(frozen=True)
 class BlobPutGrant:
     """An issued PUT capability's signed fields; its URL is the snapshot key.
@@ -364,6 +403,7 @@ class FakeBoard:
         self._max_waiters = max_waiters
         self._waiters: Counter[str] = Counter()
         self._identity_waiters: Counter[tuple[str, str]] = Counter()
+        self._worker_waiters: Counter[tuple[str, str, str]] = Counter()
         self._clock = (
             clock if clock is not None else lambda: time.time_ns() // 1_000_000
         )
@@ -375,7 +415,7 @@ class FakeBoard:
         self._tasks: dict[str, p.Task] = {}
         self._roots: set[str] = set()
         self._create_keys: dict[tuple[str, str], tuple[str, int]] = {}
-        self._pollers: dict[tuple[str, str, str], p.Poller] = {}
+        self._pollers: dict[tuple[str, str, str], _StoredPoller] = {}
         self._blobs: dict[str, bytes] = {}
         self._grants: dict[str, _BlobGrant] = {}
 
@@ -396,11 +436,26 @@ class FakeBoard:
                 for task_id, task in self._tasks.items()
             }
 
+    def _poller_view(
+        self, key: tuple[str, str, str], poller: _StoredPoller
+    ) -> p.Poller:
+        return {
+            "identity": poller["identity"],
+            "worker": poller["worker"],
+            "last_polled_at": poller["last_polled_at"],
+            "last_owned_at": poller["last_owned_at"],
+            "last_renewed_at": poller["last_renewed_at"],
+            "active": self._worker_waiters[key] > 0,
+        }
+
     @property
     def pollers(self) -> Mapping[tuple[str, str, str], p.Poller]:
         """A snapshot keyed by (topic, identity, worker)."""
         with self._lock:
-            return copy.deepcopy(self._pollers)
+            return {
+                key: self._poller_view(key, poller)
+                for key, poller in self._pollers.items()
+            }
 
     @property
     def blobs(self) -> Mapping[str, bytes]:
@@ -449,26 +504,9 @@ class FakeBoard:
         Every own glob grants create on ``<glob>/error``, exactly as Identity Add
         does. Expanded scope lengths/counts have the same protocol limits.
         """
-        scopes: p.Scopes = {
-            "create": list(create),
-            "own": list(own),
-            "read": list(read),
-        }
-        if (
-            _IDENTITY.fullmatch(name) is None
-            or not is_bearer_token(token)
-            or any(
-                len(grants) > 256 or any(not is_topic_glob(grant) for grant in grants)
-                for grants in (scopes["create"], scopes["own"], scopes["read"])
-            )
-        ):
+        if _IDENTITY.fullmatch(name) is None or not is_bearer_token(token):
             raise ValueError("Invalid identity or scope")
-        expanded = list(
-            dict.fromkeys([*scopes["create"], *(g + "/error" for g in scopes["own"])])
-        )
-        if len(expanded) > 256 or any(len(glob) > 256 for glob in expanded):
-            raise ValueError("Expanded create scope exceeds protocol limits")
-        scopes["create"] = expanded
+        scopes = _build_scopes(create=create, own=own, read=read)
         with self._lock:
             if token in self._identities or any(
                 identity["name"] == name for identity in self._identities.values()
@@ -480,6 +518,27 @@ class FakeBoard:
                 "scopes": scopes,
                 "operator": False,
             }
+
+    def update_identity(
+        self,
+        name: str,
+        *,
+        create: Iterable[str] = (),
+        own: Iterable[str] = (),
+        read: Iterable[str] = (),
+    ) -> None:
+        """Atomically replace an identity's scopes; unknown names raise KeyError.
+
+        Mirrors ``add_identity`` and ``POST /v1/identity.update``: every ``own``
+        glob expands to a ``<glob>/error`` create grant and replaces prior grants.
+        """
+        scopes = _build_scopes(create=create, own=own, read=read)
+        with self._lock:
+            for identity in self._identities.values():
+                if identity["name"] == name:
+                    identity["scopes"] = scopes
+                    return
+            raise KeyError(name)
 
     def client(self, token: str, worker_label: str = "test") -> Client:
         """Create a real protocol client without opening a socket."""
@@ -668,9 +727,9 @@ class FakeBoard:
             for topic in topics:
                 self._waiters[topic] += 1
                 self._identity_waiters[topic, caller["name"]] += 1
-        try:
-            while True:
-                with self._changed:
+                self._worker_waiters[topic, caller["name"], worker] += 1
+            try:
+                while True:
                     elapsed = max(
                         time.monotonic() - start_wall,
                         (self._now() - start_clock) / 1000,
@@ -683,9 +742,12 @@ class FakeBoard:
                     response = self._operate("own", body, caller, worker, self._now())
                     if response.status_code != 404:
                         return response
-        finally:
-            with self._changed:
+            finally:
                 for topic in topics:
+                    wkey = (topic, caller["name"], worker)
+                    self._worker_waiters[wkey] -= 1
+                    if not self._worker_waiters[wkey]:
+                        del self._worker_waiters[wkey]
                     key = (topic, caller["name"])
                     self._identity_waiters[key] -= 1
                     if not self._identity_waiters[key]:
@@ -749,6 +811,9 @@ class FakeBoard:
                         "last_owned_at": now
                         if owned_here
                         else (poller["last_owned_at"] if poller else None),
+                        "last_renewed_at": poller["last_renewed_at"]
+                        if poller
+                        else None,
                     }
             if old is None:
                 return _failure("empty")
@@ -765,10 +830,11 @@ class FakeBoard:
             self._tasks[task_id] = owned
             return _success({"ok": True, "task": owned})
         if operation == "topic.pollers":
+            cutoff = now - _WEEK
             pollers = [
-                poller
-                for (name, _, _), poller in sorted(self._pollers.items())
-                if name == topic and poller["last_polled_at"] >= now - _WEEK
+                self._poller_view(key, poller)
+                for key, poller in sorted(self._pollers.items())
+                if key[0] == topic and _poller_recent(poller, cutoff)
             ]
             return _success({"ok": True, "pollers": pollers})
         if operation == "topics.list":
@@ -810,6 +876,25 @@ class FakeBoard:
             return _failure("forbidden")
         if operation == "renew":
             task["lease_until"] = now + cast(int, body["hold_seconds"]) * 1000
+            owner = task["owner"]
+            owned_at = task["owned_at"]
+            if (
+                owner is not None
+                and owner["identity"] == identity
+                and owned_at is not None
+            ):
+                pkey = (topic, owner["identity"], owner["worker"])
+                existing_poller = self._pollers.get(pkey)
+                if existing_poller is not None:
+                    existing_poller["last_renewed_at"] = now
+                else:
+                    self._pollers[pkey] = {
+                        "identity": owner["identity"],
+                        "worker": owner["worker"],
+                        "last_polled_at": owned_at,
+                        "last_owned_at": owned_at,
+                        "last_renewed_at": now,
+                    }
             # A renewed lease moves the next expiry; recheck it.
             self._wake()
             return _success({"ok": True, "task": task})
@@ -842,10 +927,11 @@ class FakeBoard:
         grouped: dict[str, list[p.Task]] = {}
         for task in self._tasks.values():
             grouped.setdefault(task["topic"], []).append(task)
+        cutoff = now - _WEEK
         names = grouped.keys() | {
             topic
             for (topic, _, _), poller in self._pollers.items()
-            if poller["last_polled_at"] >= now - _WEEK
+            if _poller_recent(poller, cutoff)
         }
         topics: list[p.TopicSummary] = []
         for topic in sorted(names):
@@ -864,6 +950,7 @@ class FakeBoard:
                         (task["created_at"] for task in available), default=None
                     ),
                     "declared": False,
+                    "active_waiters": self._waiters[topic],
                 }
             )
         return _success({"ok": True, "topics": topics})

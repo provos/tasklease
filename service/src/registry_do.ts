@@ -11,11 +11,14 @@ import type {
   IdentityRotateRequest,
   IdentityRotateResponse,
   IdentitySummary,
+  IdentityUpdateRequest,
+  IdentityUpdateResponse,
   Scopes,
 } from "./generated/protocol";
 import type { Result } from "./types";
 
 const MAX_GLOB_LENGTH = 256;
+const MAX_SCOPE_GRANTS = 256;
 // A legal identity serializes to at most about 265 KB (256 domains and three
 // lists of 256 globs, each at most 256 characters), so a page stays near
 // 17 MB, well below the 32 MiB RPC message limit.
@@ -51,6 +54,19 @@ function publicIdentity(row: IdentityRow): IdentitySummary {
 function newToken(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
   return `tl_${base64url(String.fromCharCode(...bytes))}`;
+}
+
+function expandAndValidateScopes(
+  input: Scopes,
+): Result<{ ok: true; scopes: Scopes }> {
+  const create = [
+    ...new Set([...input.create, ...input.own.map((glob) => `${glob}/error`)]),
+  ];
+  if (create.length > MAX_SCOPE_GRANTS)
+    return failure("invalid", "Expanded create scope exceeds 256 grants");
+  if (create.some((glob) => glob.length > MAX_GLOB_LENGTH))
+    return failure("invalid", "An error grant exceeds 256 characters");
+  return { ok: true, scopes: { ...input, create } };
 }
 
 export class RegistryObject extends DurableObject<Env> {
@@ -114,18 +130,10 @@ export class RegistryObject extends DurableObject<Env> {
   }
 
   async add(request: IdentityAddRequest): Promise<Result<IdentityAddResponse>> {
-    const create = [
-      ...new Set([
-        ...request.scopes.create,
-        ...request.scopes.own.map((glob) => `${glob}/error`),
-      ]),
-    ];
-    if (create.length > 256)
-      return failure("invalid", "Expanded create scope exceeds 256 grants");
-    if (create.some((glob) => glob.length > MAX_GLOB_LENGTH))
-      return failure("invalid", "An error grant exceeds 256 characters");
+    const expanded = expandAndValidateScopes(request.scopes);
+    if (!expanded.ok) return expanded;
     const domains = JSON.stringify(request.domains);
-    const scopes = JSON.stringify({ ...request.scopes, create });
+    const scopes = JSON.stringify(expanded.scopes);
     const token = newToken();
     const hash = await hashToken(token);
     return this.ctx.storage.transactionSync(() => {
@@ -148,6 +156,45 @@ export class RegistryObject extends DurableObject<Env> {
         Date.now(),
       );
       return { ok: true, name: request.name, token };
+    });
+  }
+
+  update(request: IdentityUpdateRequest): Result<IdentityUpdateResponse> {
+    let expandedScopes: Scopes | undefined;
+    if (request.scopes !== undefined) {
+      const expanded = expandAndValidateScopes(request.scopes);
+      if (!expanded.ok) return expanded;
+      expandedScopes = expanded.scopes;
+    }
+    const sets: string[] = [];
+    const values: (string | number)[] = [];
+    if (request.domains !== undefined) {
+      sets.push("domains = ?");
+      values.push(JSON.stringify(request.domains));
+    }
+    if (expandedScopes !== undefined) {
+      sets.push("scopes = ?");
+      values.push(JSON.stringify(expandedScopes));
+    }
+    if (request.operator !== undefined) {
+      sets.push("operator = ?");
+      values.push(Number(request.operator));
+    }
+    if (sets.length === 0) {
+      return failure("invalid", "At least one field must be updated");
+    }
+    return this.ctx.storage.transactionSync(() => {
+      const row = this.ctx.storage.sql
+        .exec<IdentityRow>(
+          `UPDATE identities SET ${sets.join(", ")} WHERE name = ?
+           RETURNING name, domains, scopes, operator, created_at, last_seen_at`,
+          ...values,
+          request.name,
+        )
+        .toArray()[0];
+      return row
+        ? { ok: true, identity: publicIdentity(row) }
+        : failure("not_found");
     });
   }
 
