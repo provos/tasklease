@@ -118,14 +118,26 @@ export interface Health {
 
 const key = (...parts: string[]): string => JSON.stringify(parts);
 
-function role(
-  topic: string,
-  declared: boolean,
-  replyTopics: ReadonlySet<string>,
-): Role {
-  if (topic.endsWith("/error")) return "error";
-  if (replyTopics.has(topic)) return "reply";
-  return declared ? "work" : "other";
+function isSecondaryRole(role: Role): boolean {
+  return role === "reply" || role === "other";
+}
+
+function createRoleClassifier(
+  local: Snapshot["local"],
+): (domain: string, topic: string, declared: boolean) => Role {
+  const domainReplyTopics = new Set(
+    local.requests.map((r) => key(r.domain, r.reply_topic)),
+  );
+  const unscopedReplyTopics = new Set(local.replies.map((r) => r.topic));
+  return (domain, topic, declared) => {
+    if (topic.endsWith("/error")) return "error";
+    // Domain-scoped request reply topics take precedence in their own domain,
+    // while domain-less saved replies never shadow an explicitly declared queue.
+    if (domainReplyTopics.has(key(domain, topic))) return "reply";
+    if (declared) return "work";
+    if (unscopedReplyTopics.has(topic)) return "reply";
+    return "other";
+  };
 }
 
 function heldBy(
@@ -485,13 +497,12 @@ function isQuietTopic(
   topic: MonitorSnapshotResponse["topics"][number],
   topicRole: Role,
   generatedAt: number,
-  activeWaiters: number,
 ): boolean {
   if (
-    (topicRole !== "reply" && topicRole !== "other") ||
+    !isSecondaryRole(topicRole) ||
     topic.available !== 0 ||
     topic.held !== 0 ||
-    activeWaiters !== 0
+    (topic.active_waiters ?? 0) !== 0
   ) {
     return false;
   }
@@ -506,10 +517,7 @@ function isQuietTopic(
 }
 
 export function health(snapshot: Snapshot): Health {
-  const replyTopics = new Set([
-    ...snapshot.local.requests.map((r) => r.reply_topic),
-    ...snapshot.local.replies.map((r) => r.topic),
-  ]);
+  const classifyRole = createRoleClassifier(snapshot.local);
   const allTopics: TopicHealth[] = [];
   const allWorkers: WorkerHealth[] = [];
   const undeclaredDomains: string[] = [];
@@ -517,7 +525,7 @@ export function health(snapshot: Snapshot): Health {
     const roles = new Map(
       domain.topics.map((t) => [
         t.topic,
-        role(t.topic, t.declared, replyTopics),
+        classifyRole(domain.domain, t.topic, t.declared),
       ]),
     );
     const workTopics = new Set(
@@ -549,12 +557,7 @@ export function health(snapshot: Snapshot): Health {
         ).length,
         seen: pollerStates.filter((s) => s !== "inactive").length,
         activeWaiters,
-        quiet: isQuietTopic(
-          topic,
-          topicRole,
-          domain.generated_at,
-          activeWaiters,
-        ),
+        quiet: isQuietTopic(topic, topicRole, domain.generated_at),
         averageWaitMs: averageWait(
           domain.stats.filter((row) => row.topic === topic.topic),
         ),
@@ -577,7 +580,7 @@ export function health(snapshot: Snapshot): Health {
       age(b) - age(a) ||
       a.topic.localeCompare(b.topic),
   );
-  const primary = sorted.filter((t) => t.role === "work" || t.role === "error");
+  const primary = sorted.filter((t) => !isSecondaryRole(t.role));
   const machineList = machines(allWorkers);
   const byKey = new Map(allTopics.map((t) => [t.key, t]));
   const domains = new Set(snapshot.domains.map((d) => d.domain));
@@ -621,7 +624,7 @@ export function health(snapshot: Snapshot): Health {
   const work = allTopics.filter((t) => t.role === "work");
   return {
     topics: primary,
-    otherTopics: sorted.filter((t) => t.role === "reply" || t.role === "other"),
+    otherTopics: sorted.filter((t) => isSecondaryRole(t.role)),
     machines: machineList,
     alerts,
     requests,

@@ -1979,7 +1979,8 @@ def test_root_cleanup_narrows_temp_files_and_removes_expired_prune_markers(
     assert fresh_marker.exists()
 
     # Also verify automatic prune cleans root artifacts on a new UTC day, even
-    # when an earlier lexicographic root prune marker is corrupt.
+    # when an earlier lexicographic root prune marker is corrupt, and explicit
+    # prune_all() also tolerates malformed housekeeping markers.
     corrupt_marker = tmp_path / ".prune-0.json"
     corrupt_marker.write_text("{corrupt", encoding="utf-8")
     tasklease_tmp.write_text("temp2", encoding="utf-8")
@@ -1991,3 +1992,147 @@ def test_root_cleanup_narrows_temp_files_and_removes_expired_prune_markers(
     assert corrupt_marker.exists()
     assert other_tmp.exists()
     assert (tmp_path / f".prune-{int(now // 86400)}.json").exists()
+
+    expired_marker.write_text(
+        json.dumps({"created_at": int((now - 10 * 86400) * 1000)}), encoding="utf-8"
+    )
+    assert Store.prune_all(tmp_path) >= 1
+    assert not expired_marker.exists()
+    assert corrupt_marker.exists()
+
+
+def test_automatic_prune_honors_legacy_per_agent_claim_marker(
+    tmp_path: Path,
+    client: Client,
+    backend: Backend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 1_700_000_000.0
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    agent_a = Store("agent-a", tmp_path)
+    agent_b = Store("agent-b", tmp_path)
+    agent_c = Store("agent-c", tmp_path)
+    agent_empty = Store("agent-empty", tmp_path)
+
+    backend.replies = [task({"ok": "b"})]
+    assert agent_b.drain(client, DOMAIN, REPLY) == 1
+    backend.replies = [task({"ok": "c"})]
+    assert agent_c.drain(client, DOMAIN, REPLY) == 1
+
+    now += 8 * 86400
+    day = int(now // 86400)
+    # Simulate a 0.7.1 client that claimed today's per-agent marker on agent-b,
+    # pruned the expired reply, and saved a fresh reply for the same origin
+    # (without touching the 0.8.0 root marker).
+    (agent_b.reply_directory / f".prune-{day}.json").write_text(
+        json.dumps({"created_at": int(now * 1000)}), encoding="utf-8"
+    )
+    assert agent_b.prune() >= 1
+    agent_b._save_reply(cast(p.Task, task({"ok": "b-fresh"})), DOMAIN, REPLY)
+    assert not (tmp_path / f".prune-{day}.json").exists()
+
+    # Also verify that if agent-b still had an expired reply when 0.7.1 claimed
+    # its per-agent marker, the root sweep does not touch agent-b at all.
+    agent_claimed_expired = Store("agent-claimed-expired", tmp_path)
+    (agent_claimed_expired.reply_directory / f"{TASK}.json").write_text(
+        json.dumps(
+            {
+                "task_id": TASK,
+                "origin_id": TASK,
+                "topic": REPLY,
+                "creator": "worker-1",
+                "created_at": int((now - 10 * 86400) * 1000),
+                "received_at": int((now - 10 * 86400) * 1000),
+                "data": {"ok": "expired-but-claimed"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (agent_claimed_expired.reply_directory / f".prune-{day}.json").write_text(
+        json.dumps({"created_at": int(now * 1000)}), encoding="utf-8"
+    )
+
+    assert agent_a.drain(client, DOMAIN, REPLY) == 0
+
+    # agent-b and agent-claimed-expired were claimed by 0.7.1 so the root sweep
+    # skipped their inboxes completely.
+    assert [record.data for record in agent_b.inbox()] == [{"ok": "b-fresh"}]
+    assert [record.data for record in agent_claimed_expired.inbox()] == [
+        {"ok": "expired-but-claimed"}
+    ]
+    # agent-c was unclaimed, so the root sweep claimed its legacy per-agent
+    # marker before pruning it (preventing a later 0.7.1 sweep the same day).
+    assert agent_c.inbox() == []
+    assert (agent_c.reply_directory / f".prune-{day}.json").exists()
+    # Empty sibling stores are skipped without writing unnecessary daily markers.
+    assert not (agent_empty.reply_directory / f".prune-{day}.json").exists()
+
+    # Dead sibling agent-c must NOT churn new daily markers on subsequent days,
+    # and once its day marker expires after 7d it settles back to agent.json-only.
+    now += 86400
+    next_day = int(now // 86400)
+    assert agent_a.drain(client, DOMAIN, REPLY) == 0
+    assert (agent_c.reply_directory / f".prune-{day}.json").exists()
+    assert not (agent_c.reply_directory / f".prune-{next_day}.json").exists()
+
+    now += 7 * 86400
+    later_day = int(now // 86400)
+    assert agent_a.drain(client, DOMAIN, REPLY) == 0
+    assert not (agent_c.reply_directory / f".prune-{day}.json").exists()
+    assert not (agent_c.reply_directory / f".prune-{later_day}.json").exists()
+    assert [p.name for p in agent_c.reply_directory.iterdir()] == ["agent.json"]
+
+
+def test_timed_wait_polls_before_sibling_cleanup_and_skips_tight_budget(
+    tmp_path: Path,
+    client: Client,
+    backend: Backend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 1_700_000_000.0
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    agent = Store("agent-wait", tmp_path)
+    sibling = Store("agent-sibling", tmp_path)
+    backend.replies = [task({"ok": "old-sibling"})]
+    assert sibling.drain(client, DOMAIN, REPLY) == 1
+
+    request = submit(agent, client)
+    now += 8 * 86400
+    day = int(now // 86400)
+    root_marker = tmp_path / f".prune-{day}.json"
+
+    scanned: list[bool] = []
+    original_scan = stores._scan_agent_ids
+
+    def spy_scan(root: Path, *, strict: bool) -> list[str]:
+        scanned.append(strict)
+        return original_scan(root, strict=strict)
+
+    monkeypatch.setattr(stores, "_scan_agent_ids", spy_scan)
+
+    # 1. With a reply already queued and a tight 50ms budget, wait() polls
+    # immediately and returns the reply without scanning siblings or claiming.
+    backend.replies = [task({"ok": "fresh"}, origin_id=request.origin_id)]
+    reply = agent.wait(client, request.origin_id, timeout_seconds=0.05, wait_seconds=0)
+    assert reply is not None
+    assert reply.data == {"ok": "fresh"}
+    assert scanned == []
+    assert not root_marker.exists()
+
+    # 2. When no reply arrives within a tight 50ms budget, wait() still skips
+    # claiming the root marker so a later drain() can sweep siblings.
+    backend.created_ids = [TASK2]
+    pending = submit(agent, client)
+    assert (
+        agent.wait(client, pending.origin_id, timeout_seconds=0.05, wait_seconds=0)
+        is None
+    )
+    assert scanned == []
+    assert not root_marker.exists()
+
+    # 3. A normal drain() claims today's marker and sweeps the expired sibling.
+    assert agent.drain(client, DOMAIN, REPLY) == 0
+    assert root_marker.exists()
+    assert sibling.inbox() == []

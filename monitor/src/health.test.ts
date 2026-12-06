@@ -512,4 +512,97 @@ describe("operator health", () => {
       "No longer on the board; no local reply received",
     );
   });
+
+  it("keeps declared work queues visible when another domain or domain-less reply shares the topic name", () => {
+    const value = mockSnapshot("empty", 24, NOW);
+    const domainA = structuredClone(value.domains[0]);
+    const domainB = structuredClone(value.domains[0]);
+    domainA.domain = "alpha";
+    domainB.domain = "beta";
+    domainA.topics = [
+      {
+        topic: "jobs",
+        available: 0,
+        held: 0,
+        oldest_available_at: null,
+        declared: false,
+        active_waiters: 0,
+        pollers: [],
+        tasks: [],
+      },
+      {
+        topic: "reports",
+        available: 0,
+        held: 0,
+        oldest_available_at: null,
+        declared: false,
+        active_waiters: 0,
+        pollers: [],
+        tasks: [],
+      },
+    ];
+    domainB.topics = [
+      {
+        topic: "jobs",
+        available: 0,
+        held: 0,
+        oldest_available_at: null,
+        declared: true,
+        active_waiters: 0,
+        pollers: [],
+        tasks: [],
+      },
+      {
+        topic: "reports",
+        available: 0,
+        held: 0,
+        oldest_available_at: null,
+        declared: true,
+        active_waiters: 0,
+        pollers: [],
+        tasks: [],
+      },
+    ];
+    value.domains = [domainA, domainB];
+    value.local.requests = [
+      {
+        agent_id: "agent-a",
+        origin_id: "t_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        domain: "alpha",
+        topic: "work/run",
+        reply_topic: "jobs",
+        created_at: NOW - 60_000,
+        state: "pending",
+        data: {},
+      },
+    ];
+    value.local.replies = [
+      {
+        agent_id: "agent-a",
+        task_id: "t_01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        origin_id: "t_01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        topic: "reports",
+        creator: "worker-a",
+        created_at: NOW - 60_000,
+        received_at: NOW - 30_000,
+        matched: false,
+        duplicate: false,
+        data: {},
+      },
+    ];
+
+    const result = health(value);
+    expect(
+      result.topics.map((t) => [t.domain, t.topic, t.role, t.quiet]),
+    ).toEqual([
+      ["beta", "jobs", "work", false],
+      ["beta", "reports", "work", false],
+    ]);
+    expect(
+      result.otherTopics.map((t) => [t.domain, t.topic, t.role, t.quiet]),
+    ).toEqual([
+      ["alpha", "jobs", "reply", true],
+      ["alpha", "reports", "reply", true],
+    ]);
+  });
 });

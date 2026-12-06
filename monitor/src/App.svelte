@@ -32,7 +32,7 @@
   let topicPicker = $state<HTMLSelectElement>();
   let replyPage = $state(1);
   let showUnmatched = $state(false);
-  let showEmptyOther = $state(false);
+  let showQuietOther = $state(false);
   let hourlyOpen = $state(false);
   let allAlerts = $state(false);
   const alertLimit = 6;
@@ -262,10 +262,10 @@
 {#snippet dot(level: Level)}<span class="dot {level}" aria-hidden="true"
   ></span>{/snippet}
 
-{#snippet topicRow(topic: TopicHealth, secondary = false)}
+{#snippet topicRow(topic: TopicHealth)}
   <details
     class="topic {topic.level}"
-    class:secondary-topic={secondary}
+    class:secondary-topic={topic.role === "reply" || topic.role === "other"}
     open={expandedQueues.has(topic.key)}
     ontoggle={(event) => {
       if (event.currentTarget.open) expandedQueues.add(topic.key);
@@ -480,7 +480,7 @@
             <p class="section-note">Most urgent first · expand for tasks</p>
           </div>
           {#if board.topics.length || board.otherTopics.length}
-            {#if board.topics.length || activeOther.length || showEmptyOther}
+            {#if board.topics.length || activeOther.length || showQuietOther}
               <div class="topic-head" aria-hidden="true">
                 <span>Topic</span><span>Workers</span><span>Waiting</span><span
                   >Running</span
@@ -493,31 +493,33 @@
               {@render topicRow(topic)}
             {/each}
             {#if board.otherTopics.length}
-              {#if activeOther.length || showEmptyOther}
+              {#if activeOther.length || showQuietOther}
                 <p class="topic-group">Replies and undeclared topics</p>
               {/if}
               {#each activeOther as topic (topic.key)}
-                {@render topicRow(topic, true)}
+                {@render topicRow(topic)}
               {/each}
               {#if quietOther.length}
                 <div class="topic-group topic-group-toggle">
                   <button
                     type="button"
-                    aria-expanded={showEmptyOther}
-                    aria-controls="quiet-other-topics"
+                    aria-expanded={showQuietOther}
+                    aria-controls={showQuietOther
+                      ? "quiet-other-topics"
+                      : undefined}
                     onclick={() => {
-                      showEmptyOther = !showEmptyOther;
+                      showQuietOther = !showQuietOther;
                     }}
-                    >{showEmptyOther ? "Hide" : "Show"}
+                    >{showQuietOther ? "Hide" : "Show"}
                     {quietOther.length} empty recent {quietOther.length === 1
                       ? "topic"
                       : "topics"}</button
                   >
                 </div>
-                {#if showEmptyOther}
+                {#if showQuietOther}
                   <div id="quiet-other-topics">
                     {#each quietOther as topic (topic.key)}
-                      {@render topicRow(topic, true)}
+                      {@render topicRow(topic)}
                     {/each}
                   </div>
                 {/if}

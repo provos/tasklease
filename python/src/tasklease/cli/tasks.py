@@ -148,7 +148,10 @@ def _prune(args: argparse.Namespace) -> int:
             "topics"
         ]
         for topic in topics:
-            if topic.get("available") == 0 and topic.get("held") == 0:
+            oldest = topic.get("oldest_available_at")
+            if topic.get("available") == 0 or (
+                type(oldest) is int and oldest >= cutoff
+            ):
                 continue
             topic_matches = 0
             for task in _pages(api, selected, topic["topic"]):
@@ -171,7 +174,9 @@ def _prune(args: argparse.Namespace) -> int:
                             "domain": selected,
                             "topic": topic["topic"],
                             "id": task["id"],
-                            "lease_before": cutoff,
+                            # Fence against Renew advancing the lease between
+                            # List and Delete, even if the CLI clock is ahead.
+                            "lease_before": min(cutoff, task["lease_until"] + 1),
                         }
                     )
                 except (NotFound, Forbidden):

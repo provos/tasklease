@@ -54,12 +54,15 @@ def ensure_directory(path: Path) -> None:
         _sync_directory(directory.parent)
 
 
+TEMP_PREFIX = ".tasklease."
+
+
 @contextmanager
 def _prepared_file(path: Path, data: bytes) -> Iterator[Path]:
     ensure_directory(path.parent)
     # Keep staging names short even when the destination nearly fills MAX_PATH.
     descriptor, filename = tempfile.mkstemp(
-        prefix=".tasklease.", suffix=".tmp", dir=path.parent
+        prefix=TEMP_PREFIX, suffix=".tmp", dir=path.parent
     )
     temporary = Path(filename)
     try:
@@ -253,23 +256,28 @@ def read_json(path: Path) -> object | None:
 def cleanup_temporary_files(
     directory: Path, *, before: float, prefix: str = "."
 ) -> int:
-    """Remove regular temp files matching ``prefix`` and ``.tmp`` older than ``before``.
+    """Nonrecursively remove regular ``prefix`` + ``.tmp`` files older than ``before``.
 
     A process killed while writing may leave these behind. A live publication
     whose old temp is removed fails safely without acknowledging a server task.
     """
+    if not prefix.startswith("."):
+        raise ValueError("Temporary file prefix must start with '.'")
     removed = 0
     try:
-        entries = list(directory.iterdir())
+        with os.scandir(directory) as entries:
+            candidates = [
+                entry
+                for entry in entries
+                if entry.name.startswith(prefix) and entry.name.endswith(".tmp")
+            ]
     except FileNotFoundError:
         return removed
-    for entry in entries:
-        if not entry.name.startswith(prefix) or not entry.name.endswith(".tmp"):
-            continue
+    for entry in candidates:
         try:
-            metadata = entry.lstat()
+            metadata = entry.stat(follow_symlinks=False)
             if stat.S_ISREG(metadata.st_mode) and metadata.st_mtime < before:
-                entry.unlink()
+                os.unlink(entry.path)
                 removed += 1
         except FileNotFoundError:
             continue

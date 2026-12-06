@@ -852,10 +852,11 @@ Replies expire seven days after receipt. Pruning removes expired replies
 first, then requests older than seven days with no retained selected reply. It also
 removes abandoned publication temporaries older than a day. Draining prunes
 at most once a day across all local agents via a root-level daily marker,
-leaving empty agent directories and `agent.json` metadata intact;
+cleaning expired root prune markers and abandoned root publication temporaries
+while leaving empty agent directories and `agent.json` metadata intact;
 `tl inbox --prune` prunes the selected agent explicitly, and
 `tl inbox --all --prune` prunes all local agents along with expired root prune
-markers and `.tasklease.*.tmp` files. The 0.5.0 store
+markers and abandoned root publication temporaries. The 0.5.0 store
 rejects legacy or mismatched record filenames: upgrade requires resetting old
 local stores in a coordinated deployment (see releasing.md).
 
