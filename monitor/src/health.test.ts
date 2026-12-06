@@ -414,4 +414,102 @@ describe("operator health", () => {
       true,
     );
   });
+
+  it("marks only empty secondary topics without live pollers or waiters as quiet", () => {
+    const value = mockSnapshot("empty", 24, NOW);
+    value.domains[0].topics = [
+      {
+        topic: "work/declared-empty",
+        available: 0,
+        held: 0,
+        oldest_available_at: null,
+        declared: true,
+        active_waiters: 0,
+        pollers: [],
+        tasks: [],
+      },
+      {
+        topic: "inbox/ghost",
+        available: 0,
+        held: 0,
+        oldest_available_at: null,
+        declared: false,
+        active_waiters: 0,
+        pollers: [
+          {
+            identity: "host-1",
+            worker: "cli",
+            last_polled_at: NOW - 10 * 60_000,
+            last_owned_at: null,
+            last_renewed_at: null,
+            active: false,
+          },
+        ],
+        tasks: [],
+      },
+      {
+        topic: "inbox/live-poll",
+        available: 0,
+        held: 0,
+        oldest_available_at: null,
+        declared: false,
+        active_waiters: 0,
+        pollers: [
+          {
+            identity: "host-1",
+            worker: "cli",
+            last_polled_at: NOW - 60_000,
+            last_owned_at: null,
+            last_renewed_at: null,
+            active: false,
+          },
+        ],
+        tasks: [],
+      },
+      {
+        topic: "inbox/parked-waiter",
+        available: 0,
+        held: 0,
+        oldest_available_at: null,
+        declared: false,
+        active_waiters: 1,
+        pollers: [],
+        tasks: [],
+      },
+      {
+        topic: "inbox/has-task",
+        available: 1,
+        held: 0,
+        oldest_available_at: NOW - 60_000,
+        declared: false,
+        active_waiters: 0,
+        pollers: [],
+        tasks: [],
+      },
+    ];
+    const result = health(value);
+    expect(result.topics[0]).toMatchObject({
+      topic: "work/declared-empty",
+      quiet: false,
+    });
+    const byTopic = Object.fromEntries(
+      result.otherTopics.map((topic) => [topic.topic, topic.quiet]),
+    );
+    expect(byTopic).toEqual({
+      "inbox/ghost": true,
+      "inbox/live-poll": false,
+      "inbox/parked-waiter": false,
+      "inbox/has-task": false,
+    });
+  });
+
+  it("uses neutral status text when a pending request is no longer on the board", () => {
+    const value = mockSnapshot("building", 24, NOW);
+    const request = value.local.requests[0]!;
+    value.domains[0].topics = [];
+    const result = health(value);
+    expect(result.requests.find((r) => r.request === request)?.status).toBe(
+      "No longer on the board; no local reply received",
+    );
+  });
 });

@@ -24,6 +24,25 @@ Release preparation and verification are documented in
   immediately invalidates the handling Worker isolate's token cache on
   `identity.update`, `identity.revoke`, and `identity.rotate`.
 
+- `tl prune` now supports `--dry-run` to preview matching tasks per topic
+  without deleting, checks `max(created_at, lease_until)` so never-owned tasks
+  are not pruned 5 seconds early, skips server-held tasks and empty topics, and
+  stops paginating once `created_at` reaches the cutoff.
+- `tl monitor` collapses empty quiet secondary topics (no tasks, no parked
+  waiters, no live poller) behind an expandable toggle and uses neutral status
+  text (`No longer on the board; no local reply received`) for pending requests
+  that have left the board.
+
+### Fixed
+
+- `Store._automatic_prune()` now sweeps expired (>7d) records across all local
+  agents once per UTC day via a root-level marker (leaving empty directories
+  and `agent.json` metadata intact), preventing replies from dead ephemeral
+  agent sessions from accumulating indefinitely in `tl monitor`'s Inbox.
+  `tl inbox --all` opens stores with `initialize=False`; `Store.prune_all()`
+  and `tl inbox --all --prune` also open stores with `initialize=False` and
+  clean expired root prune markers and `.tasklease.*.tmp` files.
+
 ### Compatibility and deployment
 
 - `0.7.x` Python clients and `tl monitor` work unchanged against a `0.8.0`

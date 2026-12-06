@@ -47,6 +47,7 @@ type CancelResult = Literal["cancelled", "not_found"]
 
 _HASH = re.compile(r"[0-9a-f]{32}\Z")
 _DUPLICATE = re.compile(r"t_[0-7][0-9A-HJKMNP-TV-Z]{25}-[0-9a-f]{64}\Z")
+_PRUNE_MARKER = re.compile(r"\.prune-[0-9]+\.json\Z")
 _RETENTION_SECONDS = 7 * 86400
 _BATCH_SIZE = 100
 # Seconds a long poll leaves for its answer before the overall deadline.
@@ -331,7 +332,8 @@ class Store:
     """One agent's requester state; independent processes need no drain lock.
 
     ``initialize=False`` locates an existing agent without publishing metadata.
-    It is useful to readers such as the monitor; they must use read methods.
+    It is useful to readers (such as the monitor) and maintenance operations
+    like :meth:`prune` without creating missing storage halves.
     """
 
     def __init__(
@@ -340,7 +342,7 @@ class Store:
         if not is_segment(agent_id):
             raise StoreError("agent_id must be a topic segment of 1 to 128 characters")
         self.agent_id = agent_id
-        self.root = (default_root() if root is None else root).expanduser().absolute()
+        self.root = _resolve_root(root)
         self.request_directory = self.root / "requests" / hash_id(agent_id)
         self.reply_directory = self.root / "replies" / hash_id(agent_id)
         self.duplicate_directory = self.reply_directory / "duplicates"
@@ -893,7 +895,7 @@ class Store:
     def prune(self) -> int:
         """Remove expired records and orphaned publication temporaries."""
         now = time.time()
-        cutoff = int((now - _RETENTION_SECONDS) * 1000)
+        cutoff = _retention_cutoff(now)
         count = 0
         for reply in self.inbox():
             if reply.received_at < cutoff:
@@ -913,51 +915,153 @@ class Store:
             self.reply_directory,
             self.duplicate_directory,
         ):
-            try:
-                count += fsio.cleanup_temporary_files(directory, before=now - 86400)
-            except OSError:
-                raise StoreError("Cannot prune local publication temporaries") from None
-        for path in _files(self.reply_directory):
-            if path.name.startswith(".prune-") and path.suffix == ".json":
-                value = _read(path)
-                if value is not None and _integer(value.get("created_at")) < cutoff:
-                    count += _remove(path)
+            count += _cleanup_temporaries(directory, before=now - 86400)
+        count += _prune_expired_markers(self.reply_directory, cutoff)
         return count
 
     def _automatic_prune(self) -> None:
         now = time.time()
-        # The immutable daily claim elects one process without a drain lock.
+        # The immutable daily claim at the store root elects one process across
+        # all local agents without a drain lock.
         day = int(now // 86400)
-        path = self.reply_directory / f".prune-{day}.json"
+        path = self.root / f".prune-{day}.json"
         # Checking first skips a full publication on every call after the first.
         if (
-            not _exists(path)
-            and _publish(path, {"created_at": int(now * 1000)}) == "created"
+            _exists(path)
+            or _publish(path, {"created_at": int(now * 1000)}) != "created"
         ):
+            return
+        self_error: StoreError | None = None
+        try:
             self.prune()
+        except StoreError as error:
+            self_error = error
+        for agent_id in _scan_agent_ids(self.root, strict=False):
+            if agent_id == self.agent_id:
+                continue
+            try:
+                Store(agent_id, self.root, initialize=False).prune()
+            except StoreError:
+                continue
+        _prune_root_artifacts(self.root, now, best_effort=True)
+        if self_error is not None:
+            raise self_error
 
     @classmethod
     def agents(cls, root: Path | None = None) -> list[str]:
         """Find agent IDs through metadata, without a client or configuration."""
-        base = default_root() if root is None else root
-        agents: set[str] = set()
-        for kind in ("requests", "replies"):
-            for directory in _files(base / kind):
-                if _HASH.fullmatch(directory.name) is None:
-                    continue
-                value = _read(directory / "agent.json")
-                if value is None:
-                    raise StoreError(
-                        "Agent metadata is missing from a storage directory"
-                    )
-                agent_id = value.get("agent_id")
-                if not is_segment(agent_id) or hash_id(agent_id) != directory.name:
-                    raise StoreError(
-                        "Agent metadata does not match its storage directory"
-                    )
-                agents.add(agent_id)
-        return sorted(agents)
+        return _scan_agent_ids(_resolve_root(root), strict=True)
 
     @classmethod
     def prune_all(cls, root: Path | None = None) -> int:
-        return sum(cls(agent_id, root).prune() for agent_id in cls.agents(root))
+        base = _resolve_root(root)
+        now = time.time()
+        count = sum(
+            cls(agent_id, base, initialize=False).prune()
+            for agent_id in cls.agents(base)
+        )
+        return count + _prune_root_artifacts(base, now)
+
+
+def _resolve_root(root: Path | None) -> Path:
+    return (default_root() if root is None else root).expanduser().absolute()
+
+
+def _retention_cutoff(now: float) -> int:
+    return int((now - _RETENTION_SECONDS) * 1000)
+
+
+def _cleanup_temporaries(directory: Path, *, before: float, prefix: str = ".") -> int:
+    try:
+        return fsio.cleanup_temporary_files(directory, before=before, prefix=prefix)
+    except OSError:
+        raise StoreError("Cannot prune local publication temporaries") from None
+
+
+def _remove_expired_prune_marker(path: Path, cutoff: int) -> int:
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        raise StoreError("Cannot inspect local prune marker") from None
+    if not stat.S_ISREG(metadata.st_mode):
+        return 0
+    value = _read(path)
+    if value is not None and _integer(value.get("created_at")) < cutoff:
+        return _remove(path)
+    return 0
+
+
+def _prune_expired_markers(
+    directory: Path, cutoff: int, *, best_effort: bool = False
+) -> int:
+    count = 0
+    try:
+        entries = _files(directory)
+    except StoreError:
+        if best_effort:
+            return 0
+        raise
+    for path in entries:
+        if _PRUNE_MARKER.fullmatch(path.name) is None:
+            continue
+        try:
+            count += _remove_expired_prune_marker(path, cutoff)
+        except StoreError:
+            if not best_effort:
+                raise
+    return count
+
+
+def _prune_root_artifacts(root: Path, now: float, *, best_effort: bool = False) -> int:
+    count = 0
+    try:
+        count += _cleanup_temporaries(root, before=now - 86400, prefix=".tasklease.")
+    except StoreError:
+        if not best_effort:
+            raise
+    count += _prune_expired_markers(
+        root, _retention_cutoff(now), best_effort=best_effort
+    )
+    return count
+
+
+def _scan_agent_ids(root: Path, *, strict: bool) -> list[str]:
+    """Scan local agent directories, strictly or while isolating corrupt entries."""
+    agents: set[str] = set()
+    seen_hashes: set[str] = set()
+    for kind in ("requests", "replies"):
+        try:
+            directories = _files(root / kind)
+        except StoreError:
+            if strict:
+                raise
+            continue
+        for directory in directories:
+            if _HASH.fullmatch(directory.name) is None:
+                continue
+            if not strict and directory.name in seen_hashes:
+                continue
+            try:
+                value = _read(directory / "agent.json")
+            except StoreError:
+                if strict:
+                    raise
+                continue
+            if value is None:
+                if strict:
+                    raise StoreError(
+                        "Agent metadata is missing from a storage directory"
+                    )
+                continue
+            agent_id = value.get("agent_id")
+            if not is_segment(agent_id) or hash_id(agent_id) != directory.name:
+                if strict:
+                    raise StoreError(
+                        "Agent metadata does not match its storage directory"
+                    )
+                continue
+            agents.add(agent_id)
+            seen_hashes.add(directory.name)
+    return sorted(agents)

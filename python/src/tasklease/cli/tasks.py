@@ -139,16 +139,31 @@ def _prune(args: argparse.Namespace) -> int:
     config = configuration(args)
     selected = domain(args, config)
     cutoff = time.time_ns() // 1_000_000 - _age(text(args, "lease_older_than"))
-    deleted = skipped = 0
+    dry_run = flag(args, "dry_run")
+    include_all = flag(args, "all")
+    deleted = skipped = would_delete = 0
+    matched_topics: list[dict[str, object]] = []
     with client(args, config=config) as api:
         topics = api.topics_list({"domain": selected, "glob": text(args, "topic")})[
             "topics"
         ]
         for topic in topics:
+            if topic.get("available") == 0 and topic.get("held") == 0:
+                continue
+            topic_matches = 0
             for task in _pages(api, selected, topic["topic"]):
-                if task["lease_until"] >= cutoff or (
-                    task["owned_count"] == 0 and not flag(args, "all")
+                # tasks.list is ordered by (created_at, id) ascending, so once
+                # created_at reaches cutoff no later task can qualify.
+                if task["created_at"] >= cutoff:
+                    break
+                if (
+                    task.get("state") == "held"
+                    or task["lease_until"] >= cutoff
+                    or (task["owned_count"] == 0 and not include_all)
                 ):
+                    continue
+                if dry_run:
+                    topic_matches += 1
                     continue
                 try:
                     api.delete(
@@ -163,7 +178,20 @@ def _prune(args: argparse.Namespace) -> int:
                     skipped += 1
                 else:
                     deleted += 1
-    output({"ok": True, "deleted": deleted, "skipped": skipped})
+            if dry_run and topic_matches:
+                would_delete += topic_matches
+                matched_topics.append({"topic": topic["topic"], "count": topic_matches})
+    if dry_run:
+        output(
+            {
+                "ok": True,
+                "dry_run": True,
+                "would_delete": would_delete,
+                "topics": matched_topics,
+            }
+        )
+    else:
+        output({"ok": True, "deleted": deleted, "skipped": skipped})
     return 0
 
 
@@ -272,5 +300,13 @@ def configure_parser(
     prune.add_argument("--lease-older-than", required=True)
     prune.add_argument(
         "--all", action="store_true", help="Also include never-owned tasks"
+    )
+    prune.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "Preview matching tasks without deleting "
+            "(does not test per-task Delete authorization or concurrent leases)"
+        ),
     )
     prune.set_defaults(handler=_prune)

@@ -81,6 +81,8 @@ export interface TopicHealth {
   seen: number;
   /** Long-poll Own calls currently parked on this topic. */
   activeWaiters: number;
+  /** True for secondary topics with no tasks, no parked waiters, and no live poller. */
+  quiet: boolean;
   averageWaitMs: number | null;
   tasks: TaskSummary[];
   truncated: boolean;
@@ -438,7 +440,7 @@ function requestHealth(
       level: "ok",
       status: topic?.truncated
         ? "Queued beyond the first 100 tasks"
-        : "Not on the board: finished, reply on its way",
+        : "No longer on the board; no local reply received",
     };
   }
   const generated = topic.generatedAt;
@@ -479,6 +481,30 @@ function requestHealth(
       };
 }
 
+function isQuietTopic(
+  topic: MonitorSnapshotResponse["topics"][number],
+  topicRole: Role,
+  generatedAt: number,
+  activeWaiters: number,
+): boolean {
+  if (
+    (topicRole !== "reply" && topicRole !== "other") ||
+    topic.available !== 0 ||
+    topic.held !== 0 ||
+    activeWaiters !== 0
+  ) {
+    return false;
+  }
+  return !topic.pollers.some((poller) => {
+    const lastRenewedAt = poller.last_renewed_at ?? null;
+    return (
+      (poller.active ?? false) ||
+      generatedAt - poller.last_polled_at <= LIVE_MS ||
+      (lastRenewedAt !== null && generatedAt - lastRenewedAt <= RENEW_LIVE_MS)
+    );
+  });
+}
+
 export function health(snapshot: Snapshot): Health {
   const replyTopics = new Set([
     ...snapshot.local.requests.map((r) => r.reply_topic),
@@ -508,11 +534,13 @@ export function health(snapshot: Snapshot): Health {
       const pollerStates = topic.pollers.map(
         (p) => states.get(key(p.identity, p.worker)) ?? "inactive",
       );
+      const topicRole = roles.get(topic.topic) ?? "other";
+      const activeWaiters = topic.active_waiters ?? 0;
       const base = {
         key: key(domain.domain, topic.topic),
         domain: domain.domain,
         topic: topic.topic,
-        role: roles.get(topic.topic) ?? "other",
+        role: topicRole,
         available: topic.available,
         held: topic.held,
         oldestAvailableAt: topic.oldest_available_at,
@@ -520,7 +548,13 @@ export function health(snapshot: Snapshot): Health {
           ["busy", "live", "waiting"].includes(s),
         ).length,
         seen: pollerStates.filter((s) => s !== "inactive").length,
-        activeWaiters: topic.active_waiters ?? 0,
+        activeWaiters,
+        quiet: isQuietTopic(
+          topic,
+          topicRole,
+          domain.generated_at,
+          activeWaiters,
+        ),
         averageWaitMs: averageWait(
           domain.stats.filter((row) => row.topic === topic.topic),
         ),

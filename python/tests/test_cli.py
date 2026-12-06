@@ -761,6 +761,99 @@ def test_prune_walks_all_pages_and_topics_with_atomic_lease_guard(
     ]
 
 
+@pytest.mark.parametrize("include_never_owned", [False, True])
+def test_prune_dry_run_previews_matches_without_deleting_and_respects_created_at(
+    cli: CLI,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    include_never_owned: bool,
+) -> None:
+    monkeypatch.setattr("tasklease.cli.tasks.time.time_ns", lambda: NOW * 1_000_000)
+    # Never-owned task whose lease_until = created_at - 5000 crosses cutoff,
+    # while created_at itself is still at cutoff: must NOT match (and triggers
+    # early pagination exit before page-2).
+    borderline_never_owned = {
+        **task_summary("t_recent_never", lease=CUTOFF - 5_000, owned_count=0),
+        "created_at": CUTOFF,
+    }
+    old_never_owned = {
+        **task_summary("t_old_never", lease=CUTOFF - 5_001, owned_count=0),
+        "created_at": CUTOFF - 1,
+    }
+    server_held_skewed = {
+        **task_summary("t_held_skewed", lease=CUTOFF - 10),
+        "created_at": CUTOFF - 20,
+        "state": "held",
+    }
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        payload = body(request)
+        if operation(request) == "topics.list":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "topics": [
+                        {"topic": "inbox/empty", "available": 0, "held": 0},
+                        {"topic": "inbox/a", "available": 2, "held": 1},
+                        {"topic": "inbox/b", "available": 1, "held": 0},
+                    ],
+                },
+            )
+        if operation(request) == "tasks.list":
+            topic = payload["topic"]
+            if topic == "inbox/empty":
+                raise AssertionError("Empty topic should be skipped without tasks.list")
+            if topic == "inbox/a":
+                if payload.get("cursor") == "page-two":
+                    raise AssertionError(
+                        "Should stop paginating once created_at >= cutoff"
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": True,
+                        "tasks": [
+                            server_held_skewed,
+                            task_summary("t_owned", lease=CUTOFF - 1),
+                            borderline_never_owned,
+                        ],
+                        "cursor": "page-two",
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={"ok": True, "tasks": [old_never_owned]},
+            )
+        raise AssertionError(f"Dry run must not call {operation(request)}")
+
+    cli.respond = respond
+    args = [
+        "prune",
+        "acme",
+        "--topic",
+        "inbox/**",
+        "--lease-older-than",
+        "3d",
+        "--dry-run",
+    ]
+    if include_never_owned:
+        args.append("--all")
+    assert cli.run(args) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert json.loads(captured.out) == {
+        "ok": True,
+        "dry_run": True,
+        "would_delete": 2 if include_never_owned else 1,
+        "topics": [
+            {"topic": "inbox/a", "count": 1},
+            *([{"topic": "inbox/b", "count": 1}] if include_never_owned else []),
+        ],
+    }
+    assert all(operation(request) != "delete" for request in cli.requests)
+
+
 @pytest.mark.parametrize("age", ["0s", "12", "1.5h", "-1d"])
 def test_prune_rejects_invalid_age_without_network(
     cli: CLI, capsys: pytest.CaptureFixture[str], age: str

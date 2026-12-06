@@ -851,7 +851,11 @@ record; `not_found` leaves it in place because a reply may be in flight.
 Replies expire seven days after receipt. Pruning removes expired replies
 first, then requests older than seven days with no retained selected reply. It also
 removes abandoned publication temporaries older than a day. Draining prunes
-at most once a day; `tl inbox --prune` runs it explicitly. The 0.5.0 store
+at most once a day across all local agents via a root-level daily marker,
+leaving empty agent directories and `agent.json` metadata intact;
+`tl inbox --prune` prunes the selected agent explicitly, and
+`tl inbox --all --prune` prunes all local agents along with expired root prune
+markers and `.tasklease.*.tmp` files. The 0.5.0 store
 rejects legacy or mismatched record filenames: upgrade requires resetting old
 local stores in a coordinated deployment (see releasing.md).
 
@@ -1038,7 +1042,9 @@ tl topic declare verify/linux [--domain D] [--remove]
 
 - `prune` removes tasks whose lease ran out longer ago than the given age and
   which have been owned at least once: abandoned work. With `--all` it also
-  removes never-owned tasks.
+  removes never-owned tasks (checking `max(created_at, lease_until)` against
+  the cutoff). With `--dry-run` it previews matching per-topic counts without
+  calling Delete.
 - `move` re-posts a task elsewhere: a Consume by the operator, who may
   consume any live task (§3), into the target topic with the same data.
   Worker error records retain their wrapper; retrying work requires

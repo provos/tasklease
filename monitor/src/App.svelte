@@ -32,6 +32,7 @@
   let topicPicker = $state<HTMLSelectElement>();
   let replyPage = $state(1);
   let showUnmatched = $state(false);
+  let showEmptyOther = $state(false);
   let hourlyOpen = $state(false);
   let allAlerts = $state(false);
   const alertLimit = 6;
@@ -63,6 +64,12 @@
   );
   const inactiveMachines = $derived(
     board?.machines.filter((m) => m.state === "inactive") ?? [],
+  );
+  const activeOther = $derived(
+    board?.otherTopics.filter((topic) => !topic.quiet) ?? [],
+  );
+  const quietOther = $derived(
+    board?.otherTopics.filter((topic) => topic.quiet) ?? [],
   );
   const replies = $derived(
     (snapshot?.local.replies ?? [])
@@ -255,6 +262,99 @@
 {#snippet dot(level: Level)}<span class="dot {level}" aria-hidden="true"
   ></span>{/snippet}
 
+{#snippet topicRow(topic: TopicHealth, secondary = false)}
+  <details
+    class="topic {topic.level}"
+    class:secondary-topic={secondary}
+    open={expandedQueues.has(topic.key)}
+    ontoggle={(event) => {
+      if (event.currentTarget.open) expandedQueues.add(topic.key);
+      else expandedQueues.delete(topic.key);
+    }}
+  >
+    <summary title={singleDomain ? undefined : topic.domain}
+      ><span class="topic-name"
+        >{@render dot(topic.level)}<strong class="mono">{topic.topic}</strong
+        >{#if topic.reasons.length}<span class="reason"
+            >{topic.reasons.join(" · ")}</span
+          >{/if}{#if !singleDomain}<span class="domain mono"
+            >{topic.domain}</span
+          >{/if}</span
+      ><span class="num" data-label="Workers"
+        >{topic.role === "work" ? `${topic.serving}/${topic.seen}` : "—"}</span
+      ><span class="num" data-label="Waiting">{count(topic.available)}</span
+      ><span class="num" data-label="Running">{count(topic.held)}</span><span
+        class="num"
+        data-label="Oldest">{oldest(topic)}</span
+      ><span class="num" data-label="Avg wait"
+        >{duration(topic.averageWaitMs)}</span
+      ></summary
+    >
+    {#if expandedQueues.has(topic.key)}<div class="topic-content">
+        {#if topic.tasks.length}
+          <div class="table-scroll">
+            <table
+              class="stack"
+              aria-label={`${topic.domain} ${topic.topic} tasks`}
+            >
+              <thead
+                ><tr
+                  ><th>Task / creator</th><th>State</th><th>Owner</th><th
+                    >Lease</th
+                  ><th>Own count</th></tr
+                ></thead
+              ><tbody
+                >{#each topic.tasks as task}{@const lapsed =
+                    task.owner !== null &&
+                    task.lease_until <= topic.generatedAt}<tr
+                    ><td class="wide"
+                      ><code>{task.id}</code
+                      >{#if task.origin_id !== task.id}<span
+                          class="secondary mono">Origin {task.origin_id}</span
+                        >{/if}<span class="secondary"
+                        >Created by {task.creator} · {age(
+                          task.created_at,
+                          topic.generatedAt,
+                        )}</span
+                      ></td
+                    ><td data-label="State"
+                      ><span
+                        class="tag"
+                        class:held={task.state === "held"}
+                        class:warning={lapsed}
+                        >{lapsed ? "lease lapsed" : task.state}</span
+                      ></td
+                    ><td data-label="Owner"
+                      >{#if task.owner}<strong>{task.owner.worker}</strong><span
+                          class="secondary mono">{task.owner.identity}</span
+                        >{:else}<span class="muted">Unowned</span>{/if}</td
+                    ><td data-label="Lease" title={dateTime(task.lease_until)}
+                      >{task.owner
+                        ? lapsed
+                          ? `Lapsed ${duration(topic.generatedAt - task.lease_until)} ago`
+                          : `${duration(task.lease_until - topic.generatedAt)} left`
+                        : "—"}</td
+                    ><td data-label="Own count"
+                      ><span
+                        class:warn-text={task.owned_count > 1}
+                        title={task.owned_count > 1
+                          ? "Owned more than once: an earlier lease expired"
+                          : undefined}>{count(task.owned_count)}</span
+                      ></td
+                    ></tr
+                  >{/each}</tbody
+              >
+            </table>
+          </div>
+          {#if topic.truncated}<p class="limit-note">
+              Showing the first 100 of {count(topic.available + topic.held)}
+              tasks.
+            </p>{/if}
+        {:else}<p class="inline-empty">This topic has no tasks.</p>{/if}
+      </div>{/if}
+  </details>
+{/snippet}
+
 <div class="shell">
   <header class="topbar">
     <span class="brand"
@@ -380,122 +480,49 @@
             <p class="section-note">Most urgent first · expand for tasks</p>
           </div>
           {#if board.topics.length || board.otherTopics.length}
-            <div class="topic-head" aria-hidden="true">
-              <span>Topic</span><span>Workers</span><span>Waiting</span><span
-                >Running</span
-              ><span>Oldest</span><span>Avg wait</span>
-            </div>
-            {#each [...board.topics, ...board.otherTopics] as topic, index (topic.key)}
-              {#if index === board.topics.length}
+            {#if board.topics.length || activeOther.length || showEmptyOther}
+              <div class="topic-head" aria-hidden="true">
+                <span>Topic</span><span>Workers</span><span>Waiting</span><span
+                  >Running</span
+                ><span>Oldest</span><span>Avg wait</span>
+              </div>
+            {:else}
+              <p class="inline-empty">No active topics right now.</p>
+            {/if}
+            {#each board.topics as topic (topic.key)}
+              {@render topicRow(topic)}
+            {/each}
+            {#if board.otherTopics.length}
+              {#if activeOther.length || showEmptyOther}
                 <p class="topic-group">Replies and undeclared topics</p>
               {/if}
-              <details
-                class="topic {topic.level}"
-                class:secondary-topic={index >= board.topics.length}
-                open={expandedQueues.has(topic.key)}
-                ontoggle={(event) => {
-                  if (event.currentTarget.open) expandedQueues.add(topic.key);
-                  else expandedQueues.delete(topic.key);
-                }}
-              >
-                <summary title={singleDomain ? undefined : topic.domain}
-                  ><span class="topic-name"
-                    >{@render dot(topic.level)}<strong class="mono"
-                      >{topic.topic}</strong
-                    >{#if topic.reasons.length}<span class="reason"
-                        >{topic.reasons.join(" · ")}</span
-                      >{/if}{#if !singleDomain}<span class="domain mono"
-                        >{topic.domain}</span
-                      >{/if}</span
-                  ><span class="num" data-label="Workers"
-                    >{topic.role === "work"
-                      ? `${topic.serving}/${topic.seen}`
-                      : "—"}</span
-                  ><span class="num" data-label="Waiting"
-                    >{count(topic.available)}</span
-                  ><span class="num" data-label="Running"
-                    >{count(topic.held)}</span
-                  ><span class="num" data-label="Oldest">{oldest(topic)}</span
-                  ><span class="num" data-label="Avg wait"
-                    >{duration(topic.averageWaitMs)}</span
-                  ></summary
-                >
-                {#if expandedQueues.has(topic.key)}<div class="topic-content">
-                    {#if topic.tasks.length}
-                      <div class="table-scroll">
-                        <table
-                          class="stack"
-                          aria-label={`${topic.domain} ${topic.topic} tasks`}
-                        >
-                          <thead
-                            ><tr
-                              ><th>Task / creator</th><th>State</th><th
-                                >Owner</th
-                              ><th>Lease</th><th>Own count</th></tr
-                            ></thead
-                          ><tbody
-                            >{#each topic.tasks as task}{@const lapsed =
-                                task.owner !== null &&
-                                task.lease_until <= topic.generatedAt}<tr
-                                ><td class="wide"
-                                  ><code>{task.id}</code
-                                  >{#if task.origin_id !== task.id}<span
-                                      class="secondary mono"
-                                      >Origin {task.origin_id}</span
-                                    >{/if}<span class="secondary"
-                                    >Created by {task.creator} · {age(
-                                      task.created_at,
-                                      topic.generatedAt,
-                                    )}</span
-                                  ></td
-                                ><td data-label="State"
-                                  ><span
-                                    class="tag"
-                                    class:held={task.state === "held"}
-                                    class:warning={lapsed}
-                                    >{lapsed
-                                      ? "lease lapsed"
-                                      : task.state}</span
-                                  ></td
-                                ><td data-label="Owner"
-                                  >{#if task.owner}<strong
-                                      >{task.owner.worker}</strong
-                                    ><span class="secondary mono"
-                                      >{task.owner.identity}</span
-                                    >{:else}<span class="muted">Unowned</span
-                                    >{/if}</td
-                                ><td
-                                  data-label="Lease"
-                                  title={dateTime(task.lease_until)}
-                                  >{task.owner
-                                    ? lapsed
-                                      ? `Lapsed ${duration(topic.generatedAt - task.lease_until)} ago`
-                                      : `${duration(task.lease_until - topic.generatedAt)} left`
-                                    : "—"}</td
-                                ><td data-label="Own count"
-                                  ><span
-                                    class:warn-text={task.owned_count > 1}
-                                    title={task.owned_count > 1
-                                      ? "Owned more than once: an earlier lease expired"
-                                      : undefined}
-                                    >{count(task.owned_count)}</span
-                                  ></td
-                                ></tr
-                              >{/each}</tbody
-                          >
-                        </table>
-                      </div>
-                      {#if topic.truncated}<p class="limit-note">
-                          Showing the first 100 of {count(
-                            topic.available + topic.held,
-                          )} tasks.
-                        </p>{/if}
-                    {:else}<p class="inline-empty">
-                        This topic has no tasks.
-                      </p>{/if}
-                  </div>{/if}
-              </details>
-            {/each}
+              {#each activeOther as topic (topic.key)}
+                {@render topicRow(topic, true)}
+              {/each}
+              {#if quietOther.length}
+                <div class="topic-group topic-group-toggle">
+                  <button
+                    type="button"
+                    aria-expanded={showEmptyOther}
+                    aria-controls="quiet-other-topics"
+                    onclick={() => {
+                      showEmptyOther = !showEmptyOther;
+                    }}
+                    >{showEmptyOther ? "Hide" : "Show"}
+                    {quietOther.length} empty recent {quietOther.length === 1
+                      ? "topic"
+                      : "topics"}</button
+                  >
+                </div>
+                {#if showEmptyOther}
+                  <div id="quiet-other-topics">
+                    {#each quietOther as topic (topic.key)}
+                      {@render topicRow(topic, true)}
+                    {/each}
+                  </div>
+                {/if}
+              {/if}
+            {/if}
           {:else}<div class="empty">
               <h3>Your queues are clear</h3>
               <p>Tasks, recent pollers, and declared topics appear here.</p>
@@ -1404,6 +1431,17 @@
     border-bottom: 1px solid var(--divider);
     font-size: 0.68rem;
     font-weight: 600;
+  }
+  .topic-group:last-child {
+    border-bottom: none;
+  }
+  .topic-group-toggle {
+    padding: 5px 16px;
+  }
+  .topic-group-toggle button {
+    min-height: 24px;
+    padding: 1px 9px;
+    font-size: 0.72rem;
   }
   .secondary-topic > summary {
     opacity: 0.75;

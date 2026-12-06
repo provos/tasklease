@@ -30,12 +30,16 @@ from tasklease.worker_control import WorkerControl, request_stop
 
 
 def _inbox(args: argparse.Namespace) -> int:
-    stores = (
-        [Store(agent_id) for agent_id in Store.agents()]
-        if flag(args, "all")
-        else [agent_store(args)]
-    )
-    pruned = sum(store.prune() for store in stores) if flag(args, "prune") else None
+    pruned: int | None = None
+    if flag(args, "all"):
+        if flag(args, "prune"):
+            pruned = Store.prune_all()
+        stores = [Store(agent_id, initialize=False) for agent_id in Store.agents()]
+    else:
+        store = agent_store(args)
+        if flag(args, "prune"):
+            pruned = store.prune()
+        stores = [store]
     result: dict[str, object] = {
         "replies": [reply.to_dict() for store in stores for reply in store.inbox()]
     }

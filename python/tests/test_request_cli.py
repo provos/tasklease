@@ -556,8 +556,9 @@ def test_all_agent_inbox_and_prune_need_no_configuration_or_credentials(
             store.drain(api, DOMAIN, topic)
 
     populate(AGENT, TASK_ID, unsolicited=True)
-    now += 8 * 86400
+    now += 6 * 86400
     populate("agent-b", REPLY_ID)
+    now += 2 * 86400
     cli.config.write_text("This is not valid TOML =")
     monkeypatch.delenv("TL_TOKEN")
     assert cli.run(["inbox", "--all"]) == 0
@@ -568,7 +569,8 @@ def test_all_agent_inbox_and_prune_need_no_configuration_or_credentials(
     assert result["pruned"] >= 3
     assert len(result["replies"]) == 1
     assert result["replies"][0]["agent_id"] == "agent-b"
-    assert Store(AGENT).requests() == [] and Store(AGENT).inbox() == []
+    assert Store(AGENT, initialize=False).requests() == []
+    assert Store(AGENT, initialize=False).inbox() == []
     assert cli.requests == []
 
 

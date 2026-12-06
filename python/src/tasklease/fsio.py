@@ -250,8 +250,10 @@ def read_json(path: Path) -> object | None:
     return value
 
 
-def cleanup_temporary_files(directory: Path, *, before: float) -> int:
-    """Remove regular dot-prefixed .tmp files older than a cutoff, nonrecursively.
+def cleanup_temporary_files(
+    directory: Path, *, before: float, prefix: str = "."
+) -> int:
+    """Remove regular temp files matching ``prefix`` and ``.tmp`` older than ``before``.
 
     A process killed while writing may leave these behind. A live publication
     whose old temp is removed fails safely without acknowledging a server task.
@@ -262,7 +264,7 @@ def cleanup_temporary_files(directory: Path, *, before: float) -> int:
     except FileNotFoundError:
         return removed
     for entry in entries:
-        if not entry.name.startswith(".") or not entry.name.endswith(".tmp"):
+        if not entry.name.startswith(prefix) or not entry.name.endswith(".tmp"):
             continue
         try:
             metadata = entry.lstat()

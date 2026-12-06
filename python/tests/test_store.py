@@ -549,7 +549,7 @@ def test_state_probe_errors_are_sanitized(
         monkeypatch.setattr(time, "time", lambda: future)
         target = store._reply_path(TASK)
     else:
-        target = store.reply_directory / f".prune-{int(time.time() // 86400)}.json"
+        target = store.root / f".prune-{int(time.time() // 86400)}.json"
     original = Path.stat
 
     def inspect(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
@@ -1870,3 +1870,124 @@ def test_watch_invariant_every_deleted_reply_is_yielded_and_saved(
         assert yielded_origins <= saved_on_disk
 
     check_no_silent_ack()
+
+
+def test_automatic_prune_sweeps_other_agents_without_deleting_directories(
+    tmp_path: Path,
+    client: Client,
+    backend: Backend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 1_700_000_000.0
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    agent_a = Store("agent-a", tmp_path)
+    agent_b = Store("agent-b", tmp_path)
+    backend.replies = [task({"ok": True})]
+    assert agent_b.drain(client, DOMAIN, REPLY) == 1
+    assert len(agent_b.inbox()) == 1
+
+    # Remove agent-b's empty request half so we can verify initialize=False
+    # does not recreate it.
+    (agent_b.request_directory / "agent.json").unlink()
+    agent_b.request_directory.rmdir()
+    assert not agent_b.request_directory.exists()
+
+    now += 8 * 86400
+    assert agent_a.drain(client, DOMAIN, REPLY) == 0
+
+    day = int(now // 86400)
+    assert (tmp_path / f".prune-{day}.json").exists()
+    assert Store("agent-b", tmp_path, initialize=False).inbox() == []
+    # Empty directories and agent.json metadata remain intact for mixed-version safety.
+    assert (agent_b.reply_directory / "agent.json").exists()
+    assert not agent_b.request_directory.exists()
+    assert Store.agents(tmp_path) == ["agent-a", "agent-b"]
+
+
+def test_automatic_prune_isolates_corrupt_agents_and_sweeps_healthy_before_raising(
+    tmp_path: Path,
+    client: Client,
+    backend: Backend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 1_700_000_000.0
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    agent_a = Store("agent-a", tmp_path)
+    agent_corrupt = Store("agent-corrupt", tmp_path)
+    agent_healthy = Store("agent-healthy", tmp_path)
+
+    backend.replies = [task({"ok": True})]
+    assert agent_healthy.drain(client, DOMAIN, REPLY) == 1
+    assert len(agent_healthy.inbox()) == 1
+
+    # Corrupt another agent's reply directory with invalid JSON.
+    (agent_corrupt.reply_directory / f"{TASK}.json").write_text(
+        "{not-json", encoding="utf-8"
+    )
+
+    now += 8 * 86400
+    assert agent_a.drain(client, DOMAIN, REPLY) == 0
+    assert Store("agent-healthy", tmp_path, initialize=False).inbox() == []
+
+    # Now make the calling store itself corrupt, give another healthy store an
+    # expired reply, and advance to a fresh UTC day so self claims the marker.
+    agent_other = Store("agent-other", tmp_path)
+    backend.replies = [task({"ok": "other"})]
+    assert agent_other.drain(client, DOMAIN, REPLY) == 1
+    assert len(agent_other.inbox()) == 1
+    (agent_a.reply_directory / f"{TASK}.json").write_text("{corrupt", encoding="utf-8")
+
+    now += 8 * 86400
+    with pytest.raises(StoreError):
+        agent_a.drain(client, DOMAIN, REPLY)
+    # Healthy sibling was still pruned before self's StoreError was raised.
+    assert Store("agent-other", tmp_path, initialize=False).inbox() == []
+
+
+def test_root_cleanup_narrows_temp_files_and_removes_expired_prune_markers(
+    tmp_path: Path,
+    client: Client,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 1_700_000_000.0
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    agent = Store("agent-root-cleanup", tmp_path)
+    old_ts = now - 2 * 86400
+    tasklease_tmp = tmp_path / ".tasklease.orphan.tmp"
+    other_tmp = tmp_path / ".other-app.tmp"
+    for path in (tasklease_tmp, other_tmp):
+        path.write_text("temp", encoding="utf-8")
+        os.utime(path, (old_ts, old_ts))
+
+    expired_marker = tmp_path / ".prune-1.json"
+    expired_marker.write_text(
+        json.dumps({"created_at": int((now - 10 * 86400) * 1000)}), encoding="utf-8"
+    )
+    fresh_marker = tmp_path / f".prune-{int(now // 86400)}.json"
+    fresh_marker.write_text(
+        json.dumps({"created_at": int(now * 1000)}), encoding="utf-8"
+    )
+
+    removed = Store.prune_all(tmp_path)
+    assert removed >= 2
+    assert not tasklease_tmp.exists()
+    assert not expired_marker.exists()
+    assert other_tmp.exists()
+    assert fresh_marker.exists()
+
+    # Also verify automatic prune cleans root artifacts on a new UTC day, even
+    # when an earlier lexicographic root prune marker is corrupt.
+    corrupt_marker = tmp_path / ".prune-0.json"
+    corrupt_marker.write_text("{corrupt", encoding="utf-8")
+    tasklease_tmp.write_text("temp2", encoding="utf-8")
+    os.utime(tasklease_tmp, (old_ts, old_ts))
+    now += 8 * 86400
+    agent.drain(client, DOMAIN, REPLY)
+    assert not tasklease_tmp.exists()
+    assert not fresh_marker.exists()
+    assert corrupt_marker.exists()
+    assert other_tmp.exists()
+    assert (tmp_path / f".prune-{int(now // 86400)}.json").exists()
