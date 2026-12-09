@@ -42,10 +42,12 @@
   },
   "overrides": {
     "@typescript-eslint/typescript-estree": {
-      "minimatch": "11.0.3"
+      "minimatch": "11.0.10"
     },
     "semver": "7.8.5",
     "deepmerge": "$deepmerge",
-    "picomatch": "$picomatch"
+    "picomatch": "$picomatch",
+    "cross-spawn": "7.1.2",
+    "ws": "8.23.1"
   }
 }
