@@ -299,7 +299,7 @@ test("minimatch override preserves the typescript-estree matching API", () => {
     require.resolve("@typescript-eslint/typescript-estree/package.json"),
   );
   const { minimatch } = estreeRequire("minimatch");
-  assert.equal(estreeRequire("minimatch/package.json").version, "11.0.3");
+  assert.equal(estreeRequire("minimatch/package.json").version, "11.0.10");
   assert.equal(minimatch("src/.hidden.ts", "src/**/*.ts", { dot: true }), true);
   assert.equal(minimatch("src/index.js", "src/**/*.ts", { dot: true }), false);
   assert.equal(
