@@ -17,6 +17,7 @@ from tasklease.cli import main
 from tasklease.client import Client
 from tasklease.config import Config, load_config
 from tasklease.generated.protocol import TaskSummary
+from tasklease.testing import FakeBoard
 
 IDENTITY_TOKEN = "tl_identity-secret"
 ADMIN_TOKEN = "tla_admin-secret"
@@ -759,6 +760,182 @@ def test_prune_walks_all_pages_and_topics_with_atomic_lease_guard(
         {"domain": "acme", "topic": "work/a", "cursor": "page-two"},
         {"domain": "acme", "topic": "work/b"},
     ]
+
+
+@pytest.mark.parametrize("include_never_owned", [False, True])
+def test_prune_dry_run_previews_matches_without_deleting_and_respects_created_at(
+    cli: CLI,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    include_never_owned: bool,
+) -> None:
+    monkeypatch.setattr("tasklease.cli.tasks.time.time_ns", lambda: NOW * 1_000_000)
+    # Never-owned task whose lease_until = created_at - 5000 crosses cutoff,
+    # while created_at itself is still at cutoff: must NOT match (and triggers
+    # early pagination exit before page-2).
+    borderline_never_owned = {
+        **task_summary("t_recent_never", lease=CUTOFF - 5_000, owned_count=0),
+        "created_at": CUTOFF,
+    }
+    old_never_owned = {
+        **task_summary("t_old_never", lease=CUTOFF - 5_001, owned_count=0),
+        "created_at": CUTOFF - 1,
+    }
+    server_held_skewed = {
+        **task_summary("t_held_skewed", lease=CUTOFF - 10),
+        "created_at": CUTOFF - 20,
+        "state": "held",
+    }
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        payload = body(request)
+        if operation(request) == "topics.list":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "topics": [
+                        {"topic": "inbox/empty", "available": 0, "held": 0},
+                        {"topic": "inbox/held-only", "available": 0, "held": 2},
+                        {
+                            "topic": "inbox/fresh",
+                            "available": 3,
+                            "held": 0,
+                            "oldest_available_at": CUTOFF,
+                        },
+                        {"topic": "inbox/a", "available": 2, "held": 1},
+                        {"topic": "inbox/b", "available": 1, "held": 0},
+                    ],
+                },
+            )
+        if operation(request) == "tasks.list":
+            topic = payload["topic"]
+            if topic in {"inbox/empty", "inbox/held-only", "inbox/fresh"}:
+                raise AssertionError(
+                    f"Topic {topic} should be skipped without tasks.list"
+                )
+            if topic == "inbox/a":
+                if payload.get("cursor") == "page-two":
+                    raise AssertionError(
+                        "Should stop paginating once created_at >= cutoff"
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": True,
+                        "tasks": [
+                            server_held_skewed,
+                            task_summary("t_owned", lease=CUTOFF - 1),
+                            borderline_never_owned,
+                        ],
+                        "cursor": "page-two",
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={"ok": True, "tasks": [old_never_owned]},
+            )
+        raise AssertionError(f"Dry run must not call {operation(request)}")
+
+    cli.respond = respond
+    args = [
+        "prune",
+        "acme",
+        "--topic",
+        "inbox/**",
+        "--lease-older-than",
+        "3d",
+        "--dry-run",
+    ]
+    if include_never_owned:
+        args.append("--all")
+    assert cli.run(args) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert json.loads(captured.out) == {
+        "ok": True,
+        "dry_run": True,
+        "would_delete": 2 if include_never_owned else 1,
+        "topics": [
+            {"topic": "inbox/a", "count": 1},
+            *([{"topic": "inbox/b", "count": 1}] if include_never_owned else []),
+        ],
+    }
+    assert all(operation(request) != "delete" for request in cli.requests)
+
+
+def test_prune_fences_delete_against_concurrent_renewal_under_clock_skew(
+    cli: CLI,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    server_now_ms = 1_700_000_000_000
+    board = FakeBoard("acme", clock=lambda: server_now_ms)
+    board.add_identity(
+        "worker",
+        IDENTITY_TOKEN,
+        create=["work/**"],
+        own=["work/**"],
+        read=["work/**"],
+    )
+    with board.client(IDENTITY_TOKEN) as worker_client:
+        worker_client.create({"domain": "acme", "topic": "work/a", "data": {}})
+        owned = worker_client.own(
+            {"domain": "acme", "topic": "work/a", "hold_seconds": 1}
+        )["task"]
+        # Advance server clock 2s so the lease is lapsed (state == "available")
+        # and observed lease_until is 1s in the past.
+        server_now_ms += 2_000
+
+        # CLI clock is 5s ahead of server clock with --lease-older-than 1s,
+        # so cutoff is 4s ahead of server_now_ms.
+        cli_now_ms = server_now_ms + 5_000
+        monkeypatch.setattr(
+            "tasklease.cli.tasks.time.time_ns", lambda: cli_now_ms * 1_000_000
+        )
+
+        board_transport = board.transport()
+        renewed = False
+
+        def interleaved_respond(request: httpx.Request) -> httpx.Response:
+            nonlocal renewed
+            if operation(request) == "delete" and not renewed:
+                renewed = True
+                # Between List and Delete, the worker renews the task for 1s;
+                # its new lease_until (server_now + 1s) is STILL below the
+                # skewed CLI cutoff (server_now + 4s), so only fencing against
+                # observed lease_until + 1 prevents deleting the live lease.
+                worker_client.renew(
+                    {
+                        "domain": "acme",
+                        "topic": "work/a",
+                        "id": owned["id"],
+                        "hold_seconds": 1,
+                    }
+                )
+            forwarded = httpx.Request(
+                request.method,
+                f"{board.base_url}{request.url.path}",
+                headers=request.headers,
+                content=request.content,
+            )
+            return board_transport.handle_request(forwarded)
+
+        cli.respond = interleaved_respond
+        assert (
+            cli.run(["prune", "acme", "--topic", "work/**", "--lease-older-than", "1s"])
+            == 0
+        )
+
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert json.loads(captured.out) == {"ok": True, "deleted": 0, "skipped": 1}
+    delete_requests = [
+        body(request) for request in cli.requests if operation(request) == "delete"
+    ]
+    assert len(delete_requests) == 1
+    assert delete_requests[0]["lease_before"] == owned["lease_until"] + 1
+    assert owned["id"] in board.tasks
 
 
 @pytest.mark.parametrize("age", ["0s", "12", "1.5h", "-1d"])

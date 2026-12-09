@@ -81,6 +81,8 @@ export interface TopicHealth {
   seen: number;
   /** Long-poll Own calls currently parked on this topic. */
   activeWaiters: number;
+  /** True for secondary topics with no tasks, no parked waiters, and no live poller. */
+  quiet: boolean;
   averageWaitMs: number | null;
   tasks: TaskSummary[];
   truncated: boolean;
@@ -116,14 +118,26 @@ export interface Health {
 
 const key = (...parts: string[]): string => JSON.stringify(parts);
 
-function role(
-  topic: string,
-  declared: boolean,
-  replyTopics: ReadonlySet<string>,
-): Role {
-  if (topic.endsWith("/error")) return "error";
-  if (replyTopics.has(topic)) return "reply";
-  return declared ? "work" : "other";
+function isSecondaryRole(role: Role): boolean {
+  return role === "reply" || role === "other";
+}
+
+function createRoleClassifier(
+  local: Snapshot["local"],
+): (domain: string, topic: string, declared: boolean) => Role {
+  const domainReplyTopics = new Set(
+    local.requests.map((r) => key(r.domain, r.reply_topic)),
+  );
+  const unscopedReplyTopics = new Set(local.replies.map((r) => r.topic));
+  return (domain, topic, declared) => {
+    if (topic.endsWith("/error")) return "error";
+    // Domain-scoped request reply topics take precedence in their own domain,
+    // while domain-less saved replies never shadow an explicitly declared queue.
+    if (domainReplyTopics.has(key(domain, topic))) return "reply";
+    if (declared) return "work";
+    if (unscopedReplyTopics.has(topic)) return "reply";
+    return "other";
+  };
 }
 
 function heldBy(
@@ -438,7 +452,7 @@ function requestHealth(
       level: "ok",
       status: topic?.truncated
         ? "Queued beyond the first 100 tasks"
-        : "Not on the board: finished, reply on its way",
+        : "No longer on the board; no local reply received",
     };
   }
   const generated = topic.generatedAt;
@@ -479,11 +493,31 @@ function requestHealth(
       };
 }
 
+function isQuietTopic(
+  topic: MonitorSnapshotResponse["topics"][number],
+  topicRole: Role,
+  generatedAt: number,
+): boolean {
+  if (
+    !isSecondaryRole(topicRole) ||
+    topic.available !== 0 ||
+    topic.held !== 0 ||
+    (topic.active_waiters ?? 0) !== 0
+  ) {
+    return false;
+  }
+  return !topic.pollers.some((poller) => {
+    const lastRenewedAt = poller.last_renewed_at ?? null;
+    return (
+      (poller.active ?? false) ||
+      generatedAt - poller.last_polled_at <= LIVE_MS ||
+      (lastRenewedAt !== null && generatedAt - lastRenewedAt <= RENEW_LIVE_MS)
+    );
+  });
+}
+
 export function health(snapshot: Snapshot): Health {
-  const replyTopics = new Set([
-    ...snapshot.local.requests.map((r) => r.reply_topic),
-    ...snapshot.local.replies.map((r) => r.topic),
-  ]);
+  const classifyRole = createRoleClassifier(snapshot.local);
   const allTopics: TopicHealth[] = [];
   const allWorkers: WorkerHealth[] = [];
   const undeclaredDomains: string[] = [];
@@ -491,7 +525,7 @@ export function health(snapshot: Snapshot): Health {
     const roles = new Map(
       domain.topics.map((t) => [
         t.topic,
-        role(t.topic, t.declared, replyTopics),
+        classifyRole(domain.domain, t.topic, t.declared),
       ]),
     );
     const workTopics = new Set(
@@ -508,11 +542,13 @@ export function health(snapshot: Snapshot): Health {
       const pollerStates = topic.pollers.map(
         (p) => states.get(key(p.identity, p.worker)) ?? "inactive",
       );
+      const topicRole = roles.get(topic.topic) ?? "other";
+      const activeWaiters = topic.active_waiters ?? 0;
       const base = {
         key: key(domain.domain, topic.topic),
         domain: domain.domain,
         topic: topic.topic,
-        role: roles.get(topic.topic) ?? "other",
+        role: topicRole,
         available: topic.available,
         held: topic.held,
         oldestAvailableAt: topic.oldest_available_at,
@@ -520,7 +556,8 @@ export function health(snapshot: Snapshot): Health {
           ["busy", "live", "waiting"].includes(s),
         ).length,
         seen: pollerStates.filter((s) => s !== "inactive").length,
-        activeWaiters: topic.active_waiters ?? 0,
+        activeWaiters,
+        quiet: isQuietTopic(topic, topicRole, domain.generated_at),
         averageWaitMs: averageWait(
           domain.stats.filter((row) => row.topic === topic.topic),
         ),
@@ -543,7 +580,7 @@ export function health(snapshot: Snapshot): Health {
       age(b) - age(a) ||
       a.topic.localeCompare(b.topic),
   );
-  const primary = sorted.filter((t) => t.role === "work" || t.role === "error");
+  const primary = sorted.filter((t) => !isSecondaryRole(t.role));
   const machineList = machines(allWorkers);
   const byKey = new Map(allTopics.map((t) => [t.key, t]));
   const domains = new Set(snapshot.domains.map((d) => d.domain));
@@ -587,7 +624,7 @@ export function health(snapshot: Snapshot): Health {
   const work = allTopics.filter((t) => t.role === "work");
   return {
     topics: primary,
-    otherTopics: sorted.filter((t) => t.role === "reply" || t.role === "other"),
+    otherTopics: sorted.filter((t) => isSecondaryRole(t.role)),
     machines: machineList,
     alerts,
     requests,

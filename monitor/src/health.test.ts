@@ -414,4 +414,195 @@ describe("operator health", () => {
       true,
     );
   });
+
+  it("marks only empty secondary topics without live pollers or waiters as quiet", () => {
+    const value = mockSnapshot("empty", 24, NOW);
+    value.domains[0].topics = [
+      {
+        topic: "work/declared-empty",
+        available: 0,
+        held: 0,
+        oldest_available_at: null,
+        declared: true,
+        active_waiters: 0,
+        pollers: [],
+        tasks: [],
+      },
+      {
+        topic: "inbox/ghost",
+        available: 0,
+        held: 0,
+        oldest_available_at: null,
+        declared: false,
+        active_waiters: 0,
+        pollers: [
+          {
+            identity: "host-1",
+            worker: "cli",
+            last_polled_at: NOW - 10 * 60_000,
+            last_owned_at: null,
+            last_renewed_at: null,
+            active: false,
+          },
+        ],
+        tasks: [],
+      },
+      {
+        topic: "inbox/live-poll",
+        available: 0,
+        held: 0,
+        oldest_available_at: null,
+        declared: false,
+        active_waiters: 0,
+        pollers: [
+          {
+            identity: "host-1",
+            worker: "cli",
+            last_polled_at: NOW - 60_000,
+            last_owned_at: null,
+            last_renewed_at: null,
+            active: false,
+          },
+        ],
+        tasks: [],
+      },
+      {
+        topic: "inbox/parked-waiter",
+        available: 0,
+        held: 0,
+        oldest_available_at: null,
+        declared: false,
+        active_waiters: 1,
+        pollers: [],
+        tasks: [],
+      },
+      {
+        topic: "inbox/has-task",
+        available: 1,
+        held: 0,
+        oldest_available_at: NOW - 60_000,
+        declared: false,
+        active_waiters: 0,
+        pollers: [],
+        tasks: [],
+      },
+    ];
+    const result = health(value);
+    expect(result.topics[0]).toMatchObject({
+      topic: "work/declared-empty",
+      quiet: false,
+    });
+    const byTopic = Object.fromEntries(
+      result.otherTopics.map((topic) => [topic.topic, topic.quiet]),
+    );
+    expect(byTopic).toEqual({
+      "inbox/ghost": true,
+      "inbox/live-poll": false,
+      "inbox/parked-waiter": false,
+      "inbox/has-task": false,
+    });
+  });
+
+  it("uses neutral status text when a pending request is no longer on the board", () => {
+    const value = mockSnapshot("building", 24, NOW);
+    const request = value.local.requests[0]!;
+    value.domains[0].topics = [];
+    const result = health(value);
+    expect(result.requests.find((r) => r.request === request)?.status).toBe(
+      "No longer on the board; no local reply received",
+    );
+  });
+
+  it("keeps declared work queues visible when another domain or domain-less reply shares the topic name", () => {
+    const value = mockSnapshot("empty", 24, NOW);
+    const domainA = structuredClone(value.domains[0]);
+    const domainB = structuredClone(value.domains[0]);
+    domainA.domain = "alpha";
+    domainB.domain = "beta";
+    domainA.topics = [
+      {
+        topic: "jobs",
+        available: 0,
+        held: 0,
+        oldest_available_at: null,
+        declared: false,
+        active_waiters: 0,
+        pollers: [],
+        tasks: [],
+      },
+      {
+        topic: "reports",
+        available: 0,
+        held: 0,
+        oldest_available_at: null,
+        declared: false,
+        active_waiters: 0,
+        pollers: [],
+        tasks: [],
+      },
+    ];
+    domainB.topics = [
+      {
+        topic: "jobs",
+        available: 0,
+        held: 0,
+        oldest_available_at: null,
+        declared: true,
+        active_waiters: 0,
+        pollers: [],
+        tasks: [],
+      },
+      {
+        topic: "reports",
+        available: 0,
+        held: 0,
+        oldest_available_at: null,
+        declared: true,
+        active_waiters: 0,
+        pollers: [],
+        tasks: [],
+      },
+    ];
+    value.domains = [domainA, domainB];
+    value.local.requests = [
+      {
+        agent_id: "agent-a",
+        origin_id: "t_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        domain: "alpha",
+        topic: "work/run",
+        reply_topic: "jobs",
+        created_at: NOW - 60_000,
+        state: "pending",
+        data: {},
+      },
+    ];
+    value.local.replies = [
+      {
+        agent_id: "agent-a",
+        task_id: "t_01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        origin_id: "t_01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        topic: "reports",
+        creator: "worker-a",
+        created_at: NOW - 60_000,
+        received_at: NOW - 30_000,
+        matched: false,
+        duplicate: false,
+        data: {},
+      },
+    ];
+
+    const result = health(value);
+    expect(
+      result.topics.map((t) => [t.domain, t.topic, t.role, t.quiet]),
+    ).toEqual([
+      ["beta", "jobs", "work", false],
+      ["beta", "reports", "work", false],
+    ]);
+    expect(
+      result.otherTopics.map((t) => [t.domain, t.topic, t.role, t.quiet]),
+    ).toEqual([
+      ["alpha", "jobs", "reply", true],
+      ["alpha", "reports", "reply", true],
+    ]);
+  });
 });

@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import stat
 import time
@@ -47,12 +48,16 @@ type CancelResult = Literal["cancelled", "not_found"]
 
 _HASH = re.compile(r"[0-9a-f]{32}\Z")
 _DUPLICATE = re.compile(r"t_[0-7][0-9A-HJKMNP-TV-Z]{25}-[0-9a-f]{64}\Z")
+_PRUNE_MARKER = re.compile(r"\.prune-([0-9]+)\.json\Z")
 _RETENTION_SECONDS = 7 * 86400
+_RETENTION_DAYS = _RETENTION_SECONDS // 86400
 _BATCH_SIZE = 100
 # Seconds a long poll leaves for its answer before the overall deadline.
 _WAIT_MARGIN = 5.0
 # Seconds of consecutive transport failures a wait rides out before raising.
 _TRANSPORT_PATIENCE = 300.0
+# Minimum remaining wait budget required before a timed poll runs daily cleanup.
+_AUTOMATIC_PRUNE_MIN_BUDGET = 1.0
 
 
 def default_root() -> Path:
@@ -331,7 +336,8 @@ class Store:
     """One agent's requester state; independent processes need no drain lock.
 
     ``initialize=False`` locates an existing agent without publishing metadata.
-    It is useful to readers such as the monitor; they must use read methods.
+    It is useful to readers (such as the monitor) and maintenance operations
+    like :meth:`prune` without creating missing storage halves.
     """
 
     def __init__(
@@ -340,7 +346,7 @@ class Store:
         if not is_segment(agent_id):
             raise StoreError("agent_id must be a topic segment of 1 to 128 characters")
         self.agent_id = agent_id
-        self.root = (default_root() if root is None else root).expanduser().absolute()
+        self.root = _resolve_root(root)
         self.request_directory = self.root / "requests" / hash_id(agent_id)
         self.reply_directory = self.root / "replies" / hash_id(agent_id)
         self.duplicate_directory = self.reply_directory / "duplicates"
@@ -386,7 +392,11 @@ class Store:
         )
 
     def _parse_reply(
-        self, value: dict[str, object], *, duplicate: bool = False
+        self,
+        value: dict[str, object],
+        *,
+        duplicate: bool = False,
+        check_matched: bool = True,
     ) -> ReplyRecord:
         data = _object(value.get("data"))
         origin_id = _task_id(value.get("origin_id"))
@@ -402,7 +412,7 @@ class Store:
             created_at=_integer(value.get("created_at")),
             received_at=_integer(value.get("received_at")),
             data=data,
-            matched=_is_file(self._request_path(origin_id)),
+            matched=_is_file(self._request_path(origin_id)) if check_matched else False,
             duplicate=duplicate,
         )
 
@@ -660,15 +670,15 @@ class Store:
         """Shared streaming drain, transport-patience and backoff loop."""
         delay = poll_interval
         failing_since: float | None = None
-        last_prune_day = int(time.time() // 86400)
-        self._automatic_prune()
+        last_prune_day: int | None = None
         while (stop is None or not stop.is_set()) and (
             deadline is None or time.monotonic() < deadline
         ):
-            today = int(time.time() // 86400)
-            if today != last_prune_day:
-                self._automatic_prune()
-                last_prune_day = today
+            if deadline is None:
+                today = _utc_day(time.time())
+                if today != last_prune_day:
+                    self._automatic_prune()
+                    last_prune_day = today
             attempted = time.monotonic()
             outcome = _DrainOutcome()
             try:
@@ -720,6 +730,18 @@ class Store:
             remaining = None if deadline is None else deadline - time.monotonic()
             if remaining is not None and remaining <= 0:
                 return
+            if (
+                deadline is not None
+                and remaining is not None
+                and remaining >= _AUTOMATIC_PRUNE_MIN_BUDGET
+            ):
+                today = _utc_day(time.time())
+                if today != last_prune_day:
+                    self._automatic_prune(deadline=deadline)
+                    last_prune_day = today
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return
             # A held long poll or arriving reply resets backoff; an immediate
             # empty (including wait_refused) or transport failure backs off.
             if again:
@@ -855,14 +877,17 @@ class Store:
                 return reply
         return None
 
-    def inbox(self) -> list[ReplyRecord]:
-        result: list[ReplyRecord] = []
+    def _iter_replies(
+        self, *, check_matched: bool = True
+    ) -> Iterator[tuple[Path, ReplyRecord]]:
         for directory, duplicate in (
             (self.reply_directory, False),
             (self.duplicate_directory, True),
         ):
             for path, value in _records(directory, duplicate=duplicate):
-                record = self._parse_reply(value, duplicate=duplicate)
+                record = self._parse_reply(
+                    value, duplicate=duplicate, check_matched=check_matched
+                )
                 expected = (
                     self._duplicate_path(record.origin_id, _encode(record._content()))
                     if duplicate
@@ -872,92 +897,330 @@ class Store:
                     raise StoreError(
                         "Reply correlation does not match its storage name"
                     )
-                result.append(record)
-        return sorted(result, key=lambda record: (record.received_at, record.task_id))
+                yield path, record
+
+    def inbox(self) -> list[ReplyRecord]:
+        return sorted(
+            (record for _, record in self._iter_replies()),
+            key=lambda record: (record.received_at, record.task_id),
+        )
 
     def requests(self) -> list[RequestRecord]:
         return sorted(
-            (self._request_state(record) for record in self._intents()),
+            (self._request_state(record) for _, record in self._iter_intents()),
             key=lambda record: (record.created_at, record.origin_id),
         )
 
-    def _intents(self) -> list[RequestRecord]:
-        result: list[RequestRecord] = []
+    def _iter_intents(self) -> Iterator[tuple[Path, RequestRecord]]:
         for path, value in _records(self.request_directory):
             record = self._parse_intent(value)
             if path != self._request_path(record.origin_id):
                 raise StoreError("Request correlation does not match its storage name")
-            result.append(record)
-        return result
+            yield path, record
+
+    def _prune_requests(self, now: float, cutoff: int) -> int:
+        count = 0
+        for path, record in self._iter_intents():
+            if record.created_at < cutoff and not _exists(
+                self._reply_path(record.origin_id)
+            ):
+                count += _remove(path)
+        count += _cleanup_temporaries(self.request_directory, before=now - 86400)
+        return count
+
+    def _remove_expired_reply(
+        self, path: Path, reply: ReplyRecord, cutoff: int, next_day_marker: Path
+    ) -> int | None:
+        """Unlink ``path`` only if no next-day pruner took over and the file matches.
+
+        Returns ``None`` when ``next_day_marker`` appears so a sweep that started
+        on the previous UTC day stops unlinking stale listings immediately.
+        """
+        if _exists(next_day_marker):
+            return None
+        current = _read(path)
+        if current is None:
+            return 0
+        received_at = _integer(current.get("received_at"))
+        if (
+            current.get("task_id") != reply.task_id
+            or current.get("origin_id") != reply.origin_id
+            or received_at != reply.received_at
+            or received_at >= cutoff
+        ):
+            return 0
+        return _remove(path)
 
     def prune(self) -> int:
         """Remove expired records and orphaned publication temporaries."""
         now = time.time()
-        cutoff = int((now - _RETENTION_SECONDS) * 1000)
+        day = _utc_day(now)
+        cutoff = _retention_cutoff(now)
+        next_day_marker = self.reply_directory / _prune_marker_name(day + 1)
         count = 0
-        for reply in self.inbox():
+        handed_off = False
+        for path, reply in self._iter_replies(check_matched=False):
             if reply.received_at < cutoff:
-                path = (
-                    self._duplicate_path(reply.origin_id, _encode(reply._content()))
-                    if reply.duplicate
-                    else self._reply_path(reply.origin_id)
+                removed = self._remove_expired_reply(
+                    path, reply, cutoff, next_day_marker
                 )
-                count += _remove(path)
-        for record in self._intents():
-            if record.created_at < cutoff and not _exists(
-                self._reply_path(record.origin_id)
-            ):
-                count += _remove(self._request_path(record.origin_id))
-        for directory in (
-            self.request_directory,
-            self.reply_directory,
-            self.duplicate_directory,
-        ):
-            try:
-                count += fsio.cleanup_temporary_files(directory, before=now - 86400)
-            except OSError:
-                raise StoreError("Cannot prune local publication temporaries") from None
-        for path in _files(self.reply_directory):
-            if path.name.startswith(".prune-") and path.suffix == ".json":
-                value = _read(path)
-                if value is not None and _integer(value.get("created_at")) < cutoff:
-                    count += _remove(path)
+                if removed is None:
+                    handed_off = True
+                    break
+                count += removed
+        if not handed_off:
+            count += self._prune_requests(now, cutoff)
+            for directory in (self.reply_directory, self.duplicate_directory):
+                count += _cleanup_temporaries(directory, before=now - 86400)
+            count += _prune_expired_markers(self.reply_directory, cutoff, strict=True)
         return count
 
-    def _automatic_prune(self) -> None:
-        now = time.time()
-        # The immutable daily claim elects one process without a drain lock.
-        day = int(now // 86400)
-        path = self.reply_directory / f".prune-{day}.json"
-        # Checking first skips a full publication on every call after the first.
-        if (
-            not _exists(path)
-            and _publish(path, {"created_at": int(now * 1000)}) == "created"
+    def _prune_for_day(self, now: float) -> None:
+        """Prune this store once for ``now``'s UTC day, honoring 0.7.1's marker."""
+        if _exists(self.reply_directory) and not _claim_daily_marker(
+            self.reply_directory, now
         ):
-            self.prune()
+            return
+        self.prune()
+
+    def _automatic_prune(self, *, deadline: float | None = None) -> None:
+        """Run once-daily root-wide cleanup, isolating corrupt siblings.
+
+        Untimed callers claim the immutable root marker up front to elect one
+        process for today's UTC day. Timed callers skip up-front claiming and
+        publish the root marker only after completing the full sibling sweep,
+        so an interrupted timed sweep can be resumed later the same day.
+        Sibling inboxes are coordinated via ``0.7.1``'s per-agent daily claim
+        marker, and any ``StoreError`` from ``self`` is re-raised afterwards.
+        """
+        now = time.time()
+        day = _utc_day(now)
+        root_marker = self.root / _prune_marker_name(day)
+        if deadline is None:
+            if not _claim_daily_marker(self.root, now):
+                return
+        elif _exists(root_marker):
+            return
+        cutoff = _retention_cutoff(now)
+        self_error: StoreError | None = None
+        try:
+            self._prune_for_day(now)
+        except StoreError as error:
+            self_error = error
+        completed = True
+        if (deadline is not None and time.monotonic() >= deadline) or (
+            _utc_day(time.time()) != day
+        ):
+            completed = False
+        else:
+            for agent_id in _scan_agent_ids(self.root, strict=False):
+                if agent_id == self.agent_id:
+                    continue
+                if (deadline is not None and time.monotonic() >= deadline) or (
+                    _utc_day(time.time()) != day
+                ):
+                    completed = False
+                    break
+                action = _inspect_sibling_prune_state(self.root, agent_id, now)
+                if action == "skip":
+                    continue
+                if action == "prune_markers_only":
+                    reply_dir = self.root / "replies" / hash_id(agent_id)
+                    _prune_expired_markers(reply_dir, cutoff, strict=False)
+                    continue
+                try:
+                    sibling = Store(agent_id, self.root, initialize=False)
+                    if action == "prune_requests_only":
+                        sibling._prune_requests(now, cutoff)
+                        _prune_expired_markers(
+                            sibling.reply_directory, cutoff, strict=False
+                        )
+                    else:
+                        sibling._prune_for_day(now)
+                except StoreError:
+                    continue
+        if completed:
+            _prune_root_artifacts(self.root, now, strict_temps=False)
+            if deadline is not None:
+                try:
+                    _claim_daily_marker(self.root, now)
+                except StoreError:
+                    pass
+        if self_error is not None:
+            raise self_error
 
     @classmethod
     def agents(cls, root: Path | None = None) -> list[str]:
         """Find agent IDs through metadata, without a client or configuration."""
-        base = default_root() if root is None else root
-        agents: set[str] = set()
-        for kind in ("requests", "replies"):
-            for directory in _files(base / kind):
-                if _HASH.fullmatch(directory.name) is None:
-                    continue
-                value = _read(directory / "agent.json")
-                if value is None:
-                    raise StoreError(
-                        "Agent metadata is missing from a storage directory"
-                    )
-                agent_id = value.get("agent_id")
-                if not is_segment(agent_id) or hash_id(agent_id) != directory.name:
-                    raise StoreError(
-                        "Agent metadata does not match its storage directory"
-                    )
-                agents.add(agent_id)
-        return sorted(agents)
+        return _scan_agent_ids(_resolve_root(root), strict=True)
 
     @classmethod
     def prune_all(cls, root: Path | None = None) -> int:
-        return sum(cls(agent_id, root).prune() for agent_id in cls.agents(root))
+        """Prune every local agent without creating missing halves, plus root files."""
+        base = _resolve_root(root)
+        now = time.time()
+        count = sum(
+            cls(agent_id, base, initialize=False).prune()
+            for agent_id in cls.agents(base)
+        )
+        return count + _prune_root_artifacts(base, now, strict_temps=True)
+
+
+def _resolve_root(root: Path | None) -> Path:
+    return (default_root() if root is None else root).expanduser().absolute()
+
+
+def _utc_day(now: float) -> int:
+    return int(now // 86400)
+
+
+def _prune_marker_name(day: int) -> str:
+    return f".prune-{day}.json"
+
+
+def _retention_cutoff(now: float) -> int:
+    return int((now - _RETENTION_SECONDS) * 1000)
+
+
+def _claim_daily_marker(directory: Path, now: float) -> bool:
+    path = directory / _prune_marker_name(_utc_day(now))
+    # Checking first skips a full publication on every call after the first.
+    return (
+        not _exists(path)
+        and _publish(path, {"created_at": int(now * 1000)}) == "created"
+    )
+
+
+def _dir_has_entry(directory: Path, *, ignore: Collection[str] = ()) -> bool:
+    try:
+        with os.scandir(directory) as entries:
+            return any(entry.name not in ignore for entry in entries)
+    except FileNotFoundError:
+        return False
+
+
+def _inspect_sibling_prune_state(
+    root: Path, agent_id: str, now: float
+) -> Literal["skip", "prune_markers_only", "prune_requests_only", "prune_all"]:
+    """Classify a sibling store without sorting directories or writing markers."""
+    agent_hash = hash_id(agent_id)
+    request_dir = root / "requests" / agent_hash
+    reply_dir = root / "replies" / agent_hash
+    today = _utc_day(now)
+    today_marker = _prune_marker_name(today)
+    try:
+        if _exists(reply_dir / today_marker):
+            return "skip"
+        if _dir_has_entry(reply_dir / "duplicates"):
+            return "prune_all"
+        has_expired_marker = False
+        try:
+            with os.scandir(reply_dir) as entries:
+                for entry in entries:
+                    if entry.name in {"agent.json", "duplicates", today_marker}:
+                        continue
+                    marker = _PRUNE_MARKER.fullmatch(entry.name)
+                    if marker is not None:
+                        if int(marker.group(1)) <= today - _RETENTION_DAYS:
+                            has_expired_marker = True
+                        continue
+                    return "prune_all"
+        except FileNotFoundError:
+            pass
+        if _dir_has_entry(request_dir, ignore=("agent.json",)):
+            return "prune_requests_only"
+    except (OSError, StoreError):
+        return "prune_all"
+    return "prune_markers_only" if has_expired_marker else "skip"
+
+
+def _cleanup_temporaries(directory: Path, *, before: float, prefix: str = ".") -> int:
+    try:
+        return fsio.cleanup_temporary_files(directory, before=before, prefix=prefix)
+    except OSError:
+        raise StoreError("Cannot prune local publication temporaries") from None
+
+
+def _remove_expired_prune_marker(path: Path, cutoff: int) -> int:
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        raise StoreError("Cannot inspect local prune marker") from None
+    if not stat.S_ISREG(metadata.st_mode):
+        return 0
+    value = _read(path)
+    if value is not None and _integer(value.get("created_at")) < cutoff:
+        return _remove(path)
+    return 0
+
+
+def _prune_expired_markers(directory: Path, cutoff: int, *, strict: bool = True) -> int:
+    count = 0
+    try:
+        entries = _files(directory)
+    except StoreError:
+        if strict:
+            raise
+        return 0
+    for path in entries:
+        if _PRUNE_MARKER.fullmatch(path.name) is None:
+            continue
+        try:
+            count += _remove_expired_prune_marker(path, cutoff)
+        except StoreError:
+            if strict:
+                raise
+    return count
+
+
+def _prune_root_artifacts(root: Path, now: float, *, strict_temps: bool) -> int:
+    count = 0
+    try:
+        count += _cleanup_temporaries(root, before=now - 86400, prefix=fsio.TEMP_PREFIX)
+    except StoreError:
+        if strict_temps:
+            raise
+    # Malformed root housekeeping markers must not wedge automatic or explicit prunes.
+    count += _prune_expired_markers(root, _retention_cutoff(now), strict=False)
+    return count
+
+
+def _read_agent_id(directory: Path) -> str:
+    value = _read(directory / "agent.json")
+    if value is None:
+        raise StoreError("Agent metadata is missing from a storage directory")
+    agent_id = value.get("agent_id")
+    if not is_segment(agent_id) or hash_id(agent_id) != directory.name:
+        raise StoreError("Agent metadata does not match its storage directory")
+    return agent_id
+
+
+def _scan_agent_ids(root: Path, *, strict: bool) -> list[str]:
+    """Scan local agent directories, strictly or while isolating corrupt entries."""
+    agents: set[str] = set()
+    seen_hashes: set[str] = set()
+    for kind in ("requests", "replies"):
+        try:
+            directories = _files(root / kind)
+        except StoreError:
+            if strict:
+                raise
+            continue
+        for directory in directories:
+            if _HASH.fullmatch(directory.name) is None:
+                continue
+            # Non-strict automatic discovery only needs one valid half per hash;
+            # strict Store.agents() validates both halves to surface corruption.
+            if not strict and directory.name in seen_hashes:
+                continue
+            try:
+                agent_id = _read_agent_id(directory)
+            except StoreError:
+                if strict:
+                    raise
+                continue
+            agents.add(agent_id)
+            seen_hashes.add(directory.name)
+    return sorted(agents)
