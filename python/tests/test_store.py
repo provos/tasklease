@@ -2136,3 +2136,299 @@ def test_timed_wait_polls_before_sibling_cleanup_and_skips_tight_budget(
     assert agent.drain(client, DOMAIN, REPLY) == 0
     assert root_marker.exists()
     assert sibling.inbox() == []
+
+
+def test_consecutive_day_mixed_version_sweep_preserves_fresh_reply(
+    tmp_path: Path,
+    client: Client,
+    backend: Backend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Start 8 days before a UTC midnight boundary so the old reply is expired at
+    # 23:59:59 UTC on day D.
+    day_d = 20_000
+    now = float((day_d - 8) * 86400 + 3600)
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    agent_a = Store("agent-a", tmp_path)
+    agent_b = Store("agent-b", tmp_path)
+    backend.replies = [task({"ok": "old"}, task_id=TASK, origin_id=TASK)]
+    assert agent_b.drain(client, DOMAIN, REPLY) == 1
+
+    # Advance to 23:59:59 UTC on day D.
+    now = float(day_d * 86400 + 86399)
+    original_iter = Store._iter_replies
+    interleaved = False
+
+    def interleaved_iter_replies(self: Store, *, check_matched: bool = True) -> object:
+        nonlocal now, interleaved
+        for path, record in original_iter(self, check_matched=check_matched):
+            if self.agent_id == "agent-b" and not interleaved:
+                interleaved = True
+                # Clock rolls to 00:00:01 UTC on day D+1 after reading the
+                # expired reply and before prune() attempts to unlink it: a
+                # 0.7.1 client claims day D+1's per-agent marker, unlinks the
+                # expired reply, and saves a fresh reply for the same origin.
+                now = float((day_d + 1) * 86400 + 1)
+                (agent_b.reply_directory / f".prune-{day_d + 1}.json").write_text(
+                    json.dumps({"created_at": int(now * 1000)}), encoding="utf-8"
+                )
+                path.unlink()
+                agent_b._save_reply(
+                    cast(
+                        p.Task,
+                        task({"ok": "fresh-d-plus-1"}, task_id=TASK2, origin_id=TASK),
+                    ),
+                    DOMAIN,
+                    REPLY,
+                )
+            yield path, record
+
+    monkeypatch.setattr(Store, "_iter_replies", interleaved_iter_replies)
+    assert agent_a.drain(client, DOMAIN, REPLY) == 0
+
+    assert interleaved is True
+    assert [(r.task_id, r.data) for r in agent_b.inbox()] == [
+        (TASK2, {"ok": "fresh-d-plus-1"})
+    ]
+
+    # Defense-in-depth: even without a next-day marker (e.g., same-day explicit
+    # prune + fresh save), Store.prune() verifies the file still matches before
+    # unlinking.
+    now += 8 * 86400
+    same_day_interleaved = False
+
+    def same_day_hook(self: Store, *, check_matched: bool = True) -> object:
+        nonlocal same_day_interleaved
+        for path, record in original_iter(self, check_matched=check_matched):
+            if self.agent_id == "agent-b" and not same_day_interleaved:
+                same_day_interleaved = True
+                path.unlink()
+                agent_b._save_reply(
+                    cast(
+                        p.Task,
+                        task({"ok": "fresh-same-day"}, task_id=TASK, origin_id=TASK),
+                    ),
+                    DOMAIN,
+                    REPLY,
+                )
+            yield path, record
+
+    monkeypatch.setattr(Store, "_iter_replies", same_day_hook)
+    # Expired legacy .prune-*.json markers may be cleaned, but the fresh reply
+    # published at the same path must remain intact.
+    agent_b.prune()
+    assert same_day_interleaved is True
+    assert [(r.task_id, r.data) for r in agent_b.inbox()] == [
+        (TASK, {"ok": "fresh-same-day"})
+    ]
+
+
+def test_interrupted_timed_root_sweep_resumes_on_later_untimed_sweep(
+    tmp_path: Path,
+    client: Client,
+    backend: Backend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 1_700_000_000.0
+    mono = 100.0
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(time, "monotonic", lambda: mono)
+
+    agent_a = Store("agent-a", tmp_path)
+    agent_b = Store("agent-b", tmp_path)
+    backend.replies = [task({"ok": "expired-b"})]
+    assert agent_b.drain(client, DOMAIN, REPLY) == 1
+
+    now += 8 * 86400
+    day = int(now // 86400)
+    root_marker = tmp_path / f".prune-{day}.json"
+
+    # Simulate a timed sweep whose deadline expires right after pruning self,
+    # before reaching sibling agent-b.
+    original_prune_for_day = Store._prune_for_day
+
+    def slow_self_prune(self: Store, ts: float) -> None:
+        nonlocal mono
+        original_prune_for_day(self, ts)
+        if self.agent_id == "agent-a":
+            mono += 10.0
+
+    monkeypatch.setattr(Store, "_prune_for_day", slow_self_prune)
+    agent_a._automatic_prune(deadline=mono + 5.0)
+
+    # Interrupted timed sweep must NOT publish the root marker, leaving
+    # agent-b's expired reply eligible for a later sweep the same day.
+    assert not root_marker.exists()
+    assert len(agent_b.inbox()) == 1
+
+    # Restore fast prune and run an untimed sweep the same day: it resumes,
+    # prunes agent-b, and publishes the root marker.
+    monkeypatch.setattr(Store, "_prune_for_day", original_prune_for_day)
+    assert agent_a.drain(client, DOMAIN, REPLY) == 0
+    assert root_marker.exists()
+    assert agent_b.inbox() == []
+
+
+def test_store_retention_state_machine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stateful model checking multi-agent mixed-version retention invariants."""
+    from uuid import uuid4
+
+    from hypothesis import settings
+    from hypothesis import strategies as st
+    from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
+
+    agents = ("agent-a", "agent-b", "agent-c")
+    origins = (TASK, TASK2)
+
+    class StoreRetentionMachine(RuleBasedStateMachine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.root = tmp_path / uuid4().hex
+            self.now = float(20_000 * 86400 + 3600)
+            self.mono = 100.0
+            self.seq = 0
+            self.stores = {agent: Store(agent, self.root) for agent in agents}
+            # Maps (agent, origin) -> (task_id, received_at_ms) for selected replies.
+            self.selected: dict[tuple[str, str], tuple[str, int]] = {}
+            monkeypatch.setattr(time, "time", lambda: self.now)
+            monkeypatch.setattr(time, "monotonic", lambda: self.mono)
+
+        def _next_task_id(self) -> str:
+            self.seq += 1
+            return f"t_01ARZ3NDEKTSV4RRFFQ69G{self.seq:04d}"
+
+        def _legacy_071_prune_agent(self, agent: str) -> None:
+            """Simulate a 0.7.1 client claiming its per-agent marker and pruning."""
+            store = self.stores[agent]
+            day = int(self.now // 86400)
+            marker = store.reply_directory / f".prune-{day}.json"
+            if marker.exists():
+                return
+            marker.write_text(
+                json.dumps({"created_at": int(self.now * 1000)}), encoding="utf-8"
+            )
+            store.prune()
+            for origin in origins:
+                if not store._reply_path(origin).exists():
+                    self.selected.pop((agent, origin), None)
+
+        def _save_fresh(self, agent: str, origin: str) -> None:
+            store = self.stores[agent]
+            tid = self._next_task_id()
+            received_at = int(self.now * 1000)
+            existed = store._reply_path(origin).exists()
+            store._save_reply(
+                cast(
+                    p.Task,
+                    task(
+                        {"seq": self.seq},
+                        task_id=tid,
+                        origin_id=origin,
+                    ),
+                ),
+                DOMAIN,
+                REPLY,
+            )
+            if not existed:
+                self.selected[(agent, origin)] = (tid, received_at)
+
+        @rule(agent=st.sampled_from(agents), origin=st.sampled_from(origins))
+        def save_reply(self, agent: str, origin: str) -> None:
+            self._save_fresh(agent, origin)
+
+        @rule(days=st.integers(min_value=1, max_value=9))
+        def advance_days(self, days: int) -> None:
+            self.now += days * 86400
+
+        @rule()
+        def jump_before_midnight(self) -> None:
+            day = int(self.now // 86400) + 1
+            self.now = float(day * 86400 + 86399)
+
+        @rule(agent=st.sampled_from(agents))
+        def legacy_071_prune(self, agent: str) -> None:
+            self._legacy_071_prune_agent(agent)
+
+        @rule(agent=st.sampled_from(agents), expire_immediately=st.booleans())
+        def timed_automatic_prune(self, agent: str, expire_immediately: bool) -> None:
+            store = self.stores[agent]
+            if not expire_immediately:
+                store._automatic_prune(deadline=self.mono + 60.0)
+                return
+            original = Store._prune_for_day
+
+            def advance_mono(target: Store, ts: float) -> None:
+                original(target, ts)
+                if target.agent_id == agent:
+                    self.mono += 10.0
+
+            monkeypatch.setattr(Store, "_prune_for_day", advance_mono)
+            try:
+                store._automatic_prune(deadline=self.mono + 5.0)
+            finally:
+                monkeypatch.setattr(Store, "_prune_for_day", original)
+
+        @rule(agent=st.sampled_from(agents))
+        def untimed_automatic_prune(self, agent: str) -> None:
+            self.stores[agent]._automatic_prune()
+            # After an untimed sweep completes on the current UTC day, no
+            # expired reply should remain in any unclaimed agent's inbox.
+            cutoff = int((self.now - 7 * 86400) * 1000)
+            for name in agents:
+                for reply in self.stores[name].inbox():
+                    assert reply.received_at >= cutoff
+
+        @rule(caller=st.sampled_from(agents), sibling=st.sampled_from(agents))
+        def interleaved_midnight_legacy_replacement(
+            self, caller: str, sibling: str
+        ) -> None:
+            if caller == sibling:
+                return
+            day = int(self.now // 86400) + 1
+            self.now = float(day * 86400 + 86399)
+            original_iter = Store._iter_replies
+            fired = False
+
+            def hook(target: Store, *, check_matched: bool = True) -> object:
+                nonlocal fired
+                for path, record in original_iter(target, check_matched=check_matched):
+                    if (
+                        target.agent_id == sibling
+                        and not fired
+                        and record.received_at < int((self.now - 7 * 86400) * 1000)
+                    ):
+                        fired = True
+                        self.now = float((day + 1) * 86400 + 1)
+                        self._legacy_071_prune_agent(sibling)
+                        self._save_fresh(sibling, record.origin_id)
+                    yield path, record
+
+            monkeypatch.setattr(Store, "_iter_replies", hook)
+            try:
+                self.stores[caller]._automatic_prune()
+            finally:
+                monkeypatch.setattr(Store, "_iter_replies", original_iter)
+
+        @rule()
+        def explicit_prune_all(self) -> None:
+            Store.prune_all(self.root)
+
+        @invariant()
+        def fresh_acknowledged_replies_and_agents_preserved(self) -> None:
+            assert Store.agents(self.root) == list(agents)
+            cutoff = int((self.now - 7 * 86400) * 1000)
+            for (agent, origin), (tid, received_at) in list(self.selected.items()):
+                if received_at < cutoff:
+                    continue
+                saved = self.stores[agent].reply(origin)
+                assert saved is not None
+                assert saved.task_id == tid
+                assert saved.received_at == received_at
+
+    StoreRetentionMachine.TestCase.settings = settings(
+        max_examples=20, stateful_step_count=15, deadline=None
+    )
+    StoreRetentionMachine.TestCase("runTest").runTest()

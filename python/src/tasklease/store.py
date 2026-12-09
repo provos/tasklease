@@ -928,18 +928,51 @@ class Store:
         count += _cleanup_temporaries(self.request_directory, before=now - 86400)
         return count
 
+    def _remove_expired_reply(
+        self, path: Path, reply: ReplyRecord, cutoff: int, next_day_marker: Path
+    ) -> int | None:
+        """Unlink ``path`` only if no next-day pruner took over and the file matches.
+
+        Returns ``None`` when ``next_day_marker`` appears so a sweep that started
+        on the previous UTC day stops unlinking stale listings immediately.
+        """
+        if _exists(next_day_marker):
+            return None
+        current = _read(path)
+        if current is None:
+            return 0
+        received_at = _integer(current.get("received_at"))
+        if (
+            current.get("task_id") != reply.task_id
+            or current.get("origin_id") != reply.origin_id
+            or received_at != reply.received_at
+            or received_at >= cutoff
+        ):
+            return 0
+        return _remove(path)
+
     def prune(self) -> int:
         """Remove expired records and orphaned publication temporaries."""
         now = time.time()
+        day = _utc_day(now)
         cutoff = _retention_cutoff(now)
+        next_day_marker = self.reply_directory / _prune_marker_name(day + 1)
         count = 0
+        handed_off = False
         for path, reply in self._iter_replies(check_matched=False):
             if reply.received_at < cutoff:
-                count += _remove(path)
-        count += self._prune_requests(now, cutoff)
-        for directory in (self.reply_directory, self.duplicate_directory):
-            count += _cleanup_temporaries(directory, before=now - 86400)
-        count += _prune_expired_markers(self.reply_directory, cutoff, strict=True)
+                removed = self._remove_expired_reply(
+                    path, reply, cutoff, next_day_marker
+                )
+                if removed is None:
+                    handed_off = True
+                    break
+                count += removed
+        if not handed_off:
+            count += self._prune_requests(now, cutoff)
+            for directory in (self.reply_directory, self.duplicate_directory):
+                count += _cleanup_temporaries(directory, before=now - 86400)
+            count += _prune_expired_markers(self.reply_directory, cutoff, strict=True)
         return count
 
     def _prune_for_day(self, now: float) -> None:
@@ -953,13 +986,20 @@ class Store:
     def _automatic_prune(self, *, deadline: float | None = None) -> None:
         """Run once-daily root-wide cleanup, isolating corrupt siblings.
 
-        Claims the immutable root marker for today's UTC day, sweeps ``self``
-        and any sibling stores with work to do (respecting ``deadline`` and
-        ``0.7.1``'s per-agent daily claim), cleans root housekeeping artifacts,
-        and re-raises any ``StoreError`` from ``self`` afterwards.
+        Untimed callers claim the immutable root marker up front to elect one
+        process for today's UTC day. Timed callers skip up-front claiming and
+        publish the root marker only after completing the full sibling sweep,
+        so an interrupted timed sweep can be resumed later the same day.
+        Sibling inboxes are coordinated via ``0.7.1``'s per-agent daily claim
+        marker, and any ``StoreError`` from ``self`` is re-raised afterwards.
         """
         now = time.time()
-        if not _claim_daily_marker(self.root, now):
+        day = _utc_day(now)
+        root_marker = self.root / _prune_marker_name(day)
+        if deadline is None:
+            if not _claim_daily_marker(self.root, now):
+                return
+        elif _exists(root_marker):
             return
         cutoff = _retention_cutoff(now)
         self_error: StoreError | None = None
@@ -967,11 +1007,19 @@ class Store:
             self._prune_for_day(now)
         except StoreError as error:
             self_error = error
-        if deadline is None or time.monotonic() < deadline:
+        completed = True
+        if (deadline is not None and time.monotonic() >= deadline) or (
+            _utc_day(time.time()) != day
+        ):
+            completed = False
+        else:
             for agent_id in _scan_agent_ids(self.root, strict=False):
                 if agent_id == self.agent_id:
                     continue
-                if deadline is not None and time.monotonic() >= deadline:
+                if (deadline is not None and time.monotonic() >= deadline) or (
+                    _utc_day(time.time()) != day
+                ):
+                    completed = False
                     break
                 action = _inspect_sibling_prune_state(self.root, agent_id, now)
                 if action == "skip":
@@ -991,7 +1039,13 @@ class Store:
                         sibling._prune_for_day(now)
                 except StoreError:
                     continue
-        _prune_root_artifacts(self.root, now, strict_temps=False)
+        if completed:
+            _prune_root_artifacts(self.root, now, strict_temps=False)
+            if deadline is not None:
+                try:
+                    _claim_daily_marker(self.root, now)
+                except StoreError:
+                    pass
         if self_error is not None:
             raise self_error
 
