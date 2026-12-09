@@ -2274,7 +2274,7 @@ def test_store_retention_state_machine(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Stateful model checking multi-agent mixed-version retention invariants."""
-    from uuid import uuid4
+    from itertools import count
 
     from hypothesis import settings
     from hypothesis import strategies as st
@@ -2282,11 +2282,13 @@ def test_store_retention_state_machine(
 
     agents = ("agent-a", "agent-b", "agent-c")
     origins = (TASK, TASK2)
+    histories = count()
 
     class StoreRetentionMachine(RuleBasedStateMachine):
         def __init__(self) -> None:
             super().__init__()
-            self.root = tmp_path / uuid4().hex
+            # Duplicate reply filenames need room under Windows MAX_PATH.
+            self.root = tmp_path / str(next(histories))
             self.now = float(20_000 * 86400 + 3600)
             self.mono = 100.0
             self.seq = 0

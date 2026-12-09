@@ -6,6 +6,8 @@ Release preparation and verification are documented in
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-08
+
 ### Added
 
 - Distinct poller renewal liveness (`Poller.last_renewed_at`) and live parked
@@ -57,6 +59,9 @@ Release preparation and verification are documented in
   (`additionalProperties: false`) should update to the `0.8.0` schemas.
 - Upgrading the Domain Durable Object automatically applies schema migration
   version 6 → 7 (`pollers.last_renewed_at` column and partial index).
+- Deploy the bundled 0.8.0 Worker to use `tl identity update`, see active
+  waiters, and track poller renewals. Existing requesters, workers, and
+  monitors can continue using the earlier service during the upgrade.
 
 ## [0.7.1] - 2026-11-22
 

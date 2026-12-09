@@ -1642,3 +1642,40 @@ schema.
 | --- | --- |
 | `tasklease-0.7.1-py3-none-any.whl` | `8ef92d2e4c7fecc5a275a1734d4db1d496ca1d4aa12315beac14bcfc666b1636` |
 | `tasklease-0.7.1.tar.gz` | `67b70279bcd9b19a81664664a599a42df98cd81775c871e78154fbc83658d946` |
+
+## 0.8.0 candidate acceptance (2026-12-08)
+
+Candidate `5b6d3a6164d0bee3ee6add26b0c3539bbc843d61` was built from a clean
+checkout after [PR #30](https://github.com/provos/tasklease/pull/30).
+
+- The initial candidate failed the npm audit. The release branch updates the
+  locked `cross-spawn`, `minimatch`, and `ws` versions. The locked install and
+  dependency policy verified 301 registry versions with zero npm audit
+  findings. Both distributions passed metadata, license, dashboard, Worker,
+  and wheel `RECORD` checks.
+- `make check` and `make build` passed on the final candidate. The Worker
+  passed 253 tests, the monitor passed 58, and Python and tooling passed
+  1,354 with three platform skips. Conformance passed 530 with 45 expected
+  backend and platform skips.
+- Installed-wheel tests without Node passed on macOS and Linux (1,237 passed,
+  three Windows-only skips each) and Windows (1,222 passed, 18 platform skips).
+  The first Windows run found that the retention state-machine test's temporary
+  path exceeded the Windows limit when saving a duplicate reply. The fixture
+  uses shorter per-history paths and the rebuilt candidate passed the rerun,
+  including Windows file sharing and both Task Scheduler parsers.
+- The isolated Cloudflare Worker upgraded from 0.7.1 and preserved the scoped
+  credential, queued work, held lease, and hourly stats. The published 0.7.1
+  client processed the queued request and saved its reply against 0.8.0. The
+  new client returned the expected `identity.update` upgrade diagnostic
+  against 0.7.1 and kept the same token usable after an identity update on
+  0.8.0. Real R2 rejected the wrong signed content length and returned the
+  exact bytes from the valid upload. Test tasks and the temporary identity
+  were removed. The final candidate's runtime bytes match the wheel used for
+  the isolated deployment. The rebuild changed the generated Worker README
+  timestamp, the source map's `sourceRoot`, and the wheel's `RECORD`.
+
+| Candidate artifact | SHA-256 |
+| --- | --- |
+| Wheel | `db42c4cf0a07f6e30aa03793ab3b9457de46d13efab36265dd21e2d9a67655f2` |
+| Source distribution | `10da29ce875d92f0376c87229e98246ea8ab76405977563f1ad72156b923456f` |
+| Native acceptance ZIP | `082f447a710d1b958c822586c2c894e3da15c34825dc1fe463068f2cfb1d771b` |
